@@ -30,7 +30,7 @@ private var matchedCharacterCount = 0
 private var followStartTime: Date?
 
 var isAvailable: Bool {
-SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))!= nil
+SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) != nil
 }
 
 // MARK: - 启动 / 停止
@@ -46,7 +46,7 @@ self.lastMatchTime = Date()
 SFSpeechRecognizer.requestAuthorization { [weak self] status in
 DispatchQueue.main.async {
 guard let self else { return}
-guard status ==.authorized else {
+guard status == .authorized else {
 self.statusMessage = "语音识别权限未打开，跟读不可用，已自动切到匀速模式。"
 return
 }
@@ -91,7 +91,7 @@ self.recognizedText = text
 self.matchRecognizedText(text)
 }
 }
-if error!= nil {
+if error != nil {
 DispatchQueue.main.async { self.stopFollowing()}
 }
 }
@@ -121,7 +121,7 @@ measuredWordsPerMinute = Double(matchedCharacterCount) / minutes
 
 private func matchRecognizedText(_ text: String) {
 let normalized = Self.normalize(text)
-guard!normalized.isEmpty,!normalizedSentences.isEmpty else { return}
+guard !normalized.isEmpty, !normalizedSentences.isEmpty else { return }
 
 // 策略：从当前句开始往后最多看 5 句，找识别文本尾部和哪句重叠最多。
 // 读错一两个字不怕（用包含/前缀匹配），跳了一句也能直接跳过去重新定位。
@@ -137,7 +137,7 @@ bestIndex = index
 }
 }
 // 至少连续对上 2 个字才推进，避免误触发乱跳
-if bestScore >= 2, bestIndex!= currentSentenceIndex {
+if bestScore >= 2, bestIndex != currentSentenceIndex {
 currentSentenceIndex = bestIndex
 matchedCharacterCount += bestScore
 lastMatchTime = Date()
@@ -156,7 +156,7 @@ for (a, b) in zip(tail, sentence) {
 if a == b { score += 1} else { break}
 }
 // 兜底：整句出现在识别文本里也算对上
-if score == 0,!sentence.isEmpty, normalizedContains(recognized, sentence) {
+if score == 0, !sentence.isEmpty, normalizedContains(recognized, sentence) {
 return sentence.count
 }
 return score
@@ -173,7 +173,7 @@ static func normalize(_ text: String) -> String {
 var result = text
 let punctuation = CharacterSet(charactersIn: "，。！？、；：,.!?;: \n\t「」『』（）()《》\"'“”‘’·…—-")
 result = result.components(separatedBy: punctuation).joined()
-result = result.applyingTransform(.fullwidthToHalfwidth, reverse: false)?? result
+result = result.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? result
 return result
 }
 }
