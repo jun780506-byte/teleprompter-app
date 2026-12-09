@@ -1,0 +1,51 @@
+name: Build unsigned IPA
+
+# 用途：在 GitHub 的 macOS 机器上编译出未签名 IPA（.ipa 文件）。
+# 本机是 Linux，没有 Xcode，所以不能在本机编译；推到 GitHub 后 Actions 会自动跑。
+# 产物是未签名 IPA，需要再用 Zeus / SideStore / Sideloadly 等工具
+# 用你自己的免费 Apple ID 签名后安装（见 README 第 3 节）。
+# 不需要把 Apple ID / 密码放进 GitHub，签名步骤全在你手机/电脑上做。
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer || sudo xcode-select -s /Applications/Xcode_16.app/Contents/Developer || xcodebuild -version
+          xcodebuild -version
+
+      - name: Build archive (unsigned)
+        run: |
+          xcodebuild -project TeleprompterApp.xcodeproj \
+            -scheme "提词器" \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath build/TeleprompterApp.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            archive
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p build/Payload
+          cp -r build/TeleprompterApp.xcarchive/Products/Applications/提词器.app build/Payload/
+          cd build && zip -r TeleprompterApp-unsigned.ipa Payload
+          ls -lh TeleprompterApp-unsigned.ipa
+          unzip -l TeleprompterApp-unsigned.ipa | head -n 30
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: TeleprompterApp-unsigned-ipa
+          path: build/TeleprompterApp-unsigned.ipa
+          retention-days: 30
