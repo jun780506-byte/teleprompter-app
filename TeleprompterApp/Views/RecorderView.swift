@@ -1,0 +1,385 @@
+import AVFoundation
+import SwiftUI
+
+// MARK: - 录制页：相机预览（带美颜）+ 悬浮提词（不进成片）
+//
+// 布局：整屏是美颜后的相机预览；提词文字以黑底半透明条浮在预览上方，
+// 是 SwiftUI 图层，不进 AVAssetWriter，所以录出来的视频里没有提词。
+// 这就是本 App 替代“盖在原相机上”的正确做法：iOS 不允许任何 App 悬浮
+// 盖在苹果原相机 App 上面，所以 App 内自己录像，画质用同一颗摄像头传感器，
+// 1080p / 4K 可选，成片存到相册。
+
+struct RecorderView: View {
+    let script: Script
+
+    @StateObject private var camera = CameraManager()
+    @StateObject private var follow = SpeechFollowManager()
+
+    // 提词设置
+    @State private var fontSize: Double = 36
+    @State private var scrollSpeed: Double = 1.0        // 匀速倍率 0.5x ~ 2x
+    @State private var backgroundOpacity: Double = 0.75 // 提词条背景不透明度
+    @State private var mirrorMode = false               // 配合提词器硬件反着显示
+    @State private var followMode = true                // 默认智能跟读
+    @State private var showSettings = false
+    @State private var showBeauty = false
+
+    // 状态
+    @State private var currentIndex = 0
+    @State private var isPaused = false
+    @State private var countdown: Int? = nil
+    @State private var isRecording = false
+    @State private var showSavedToast = false
+    @State private var uniformTimer: Timer?
+
+    private var sentences: [String] { script.sentences }
+
+    var body: some View {
+        ZStack {
+            // 1) 美颜后的相机预览（全屏）
+            CameraPreviewView(camera: camera)
+                .ignoresSafeArea()
+
+            // 2) 提词浮层（只显示，不录制）
+            VStack(spacing: 0) {
+                // 顶部状态条
+                HStack {
+                    Label(followMode ? "智能跟读" : "匀速滚动", systemImage: followMode ? "waveform" : "speedometer")
+                    Spacer()
+                    if camera.isRecording {
+                        Label("录制中", systemImage: "record.circle.fill")
+                            .foregroundStyle(.red)
+                    }
+                    Text("\(min(currentIndex + 1, max(sentences.count, 1)))/\(sentences.count)")
+                        .monospacedDigit()
+                }
+                .font(.caption)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.45))
+
+                // 提词滚动区
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 18) {
+                            ForEach(Array(sentences.enumerated()), id: \.offset) { index, sentence in
+                                Text(sentence)
+                                    .font(.system(size: fontSize, weight: .semibold))
+                                    .foregroundStyle(index == currentIndex ? .white : .white.opacity(0.55))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        index == currentIndex
+                                            ? Color.yellow.opacity(0.85)
+                                            : Color.clear
+                                    )
+                                    .foregroundStyle(index == currentIndex ? .black : .white)
+                                    .cornerRadius(8)
+                                    .id(index)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 120)
+                    }
+                    .background(Color.black.opacity(backgroundOpacity))
+                    .scaleEffect(x: mirrorMode ? -1 : 1, y: 1) // 镜像模式：配合提词器硬件
+                    .onChange(of: currentIndex) { _, newValue in
+                        withAnimation(.easeInOut(duration: 0.4)) {
+                            proxy.scrollTo(newValue, anchor: .center)
+                        }
+                    }
+                    .onChange(of: follow.currentSentenceIndex) { _, newValue in
+                        if followMode, !isPaused {
+                            currentIndex = min(newValue, max(sentences.count - 1, 0))
+                        }
+                    }
+                }
+
+                Spacer()
+
+                // 进度条
+                ProgressView(value: Double(max(currentIndex, 0) + 1),
+                             total: Double(max(sentences.count, 1)))
+                    .tint(.yellow)
+                    .padding(.horizontal, 16)
+
+                // 底部大按钮（单手操作）
+                HStack(spacing: 12) {
+                    Button {
+                        isPaused.toggle()
+                        if isPaused { stopUniformTimer() } else { startUniformTimerIfNeeded() }
+                    } label: {
+                        Label(isPaused ? "继续" : "暂停", systemImage: isPaused ? "play.fill" : "pause.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.white)
+                    .foregroundStyle(.black)
+
+                    Button {
+                        currentIndex = 0
+                        follow.currentSentenceIndex = 0
+                    } label: {
+                        Label("回开头", systemImage: "arrow.counterclockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+
+                    Button {
+                        showBeauty.toggle()
+                    } label: {
+                        Label("美颜", systemImage: camera.beauty.enabled ? "face.smiling.fill" : "face.smiling")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(camera.beauty.enabled ? .yellow : .white)
+
+                    Button {
+                        showSettings.toggle()
+                    } label: {
+                        Label("设置", systemImage: "slider.horizontal.3")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+
+                // 录制主按钮
+                Button {
+                    toggleRecording()
+                } label: {
+                    HStack {
+                        Image(systemName: isRecording ? "stop.fill" : "video.fill")
+                        Text(isRecording ? "停止录像" : "开始录像")
+                            .font(.headline)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(isRecording ? .red : .yellow)
+                .foregroundStyle(isRecording ? .white : .black)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
+            }
+
+            // 美颜面板（从底部弹出）
+            if showBeauty {
+                beautyPanel
+            }
+            // 设置面板
+            if showSettings {
+                settingsPanel
+            }
+            // 3-2-1 倒计时
+            if let countdown {
+                Text("\(countdown)")
+                    .font(.system(size: 120, weight: .bold))
+                    .foregroundStyle(.white)
+                    .shadow(radius: 10)
+            }
+            // 保存提示
+            if showSavedToast {
+                Text("视频已保存到相册")
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color.black.opacity(0.8))
+                    .foregroundStyle(.white)
+                    .cornerRadius(20)
+                    .offset(y: -120)
+            }
+        }
+        .navigationTitle(script.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button("前置摄像头") { if camera.currentPosition != .front { camera.switchCamera() } }
+                    Button("后置摄像头") { if camera.currentPosition != .back { camera.switchCamera() } }
+                    Picker("清晰度", selection: $camera.videoQuality) {
+                        ForEach(CameraManager.VideoQuality.allCases) { quality in
+                            Text(quality.rawValue).tag(quality)
+                        }
+                    }
+                    .onChange(of: camera.videoQuality) { _, newValue in
+                        camera.setQuality(newValue)
+                    }
+                } label: {
+                    Image(systemName: "camera.fill")
+                }
+            }
+        }
+        .onAppear {
+            camera.checkPermissionAndStart()
+            if followMode { follow.startFollowing(sentences: sentences) }
+            else { startUniformTimerIfNeeded() }
+        }
+        .onDisappear {
+            stopUniformTimer()
+            follow.stopFollowing()
+            if camera.isRecording { camera.stopRecording() }
+            camera.stopSession()
+        }
+        .onChange(of: camera.lastSavedVideoURL) { _, newValue in
+            if newValue != nil {
+                showSavedToast = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { showSavedToast = false }
+            }
+        }
+        .overlay(alignment: .top) {
+            if let error = camera.errorMessage {
+                Text(error)
+                    .font(.footnote)
+                    .padding(8)
+                    .background(Color.red.opacity(0.85))
+                    .foregroundStyle(.white)
+                    .cornerRadius(8)
+                    .padding(.top, 60)
+                    .onTapGesture { camera.errorMessage = nil }
+            }
+        }
+    }
+
+    // MARK: - 美颜面板：开关 + 总强度 0-100%（默认 50%）+ 磨皮/美白分项
+
+    private var beautyPanel: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("美颜").font(.headline)
+                Spacer()
+                Button("关闭面板") { showBeauty = false }
+                    .font(.subheadline)
+            }
+            Toggle("美颜开关（一键关）", isOn: $camera.beauty.enabled)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("总强度：\(Int(camera.beauty.intensity * 100))%（默认 50%）")
+                Slider(value: $camera.beauty.intensity, in: 0...1, step: 0.01)
+                    .tint(.yellow)
+                    .disabled(!camera.beauty.enabled)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("磨皮：\(Int(camera.beauty.smoothing * 100))%")
+                Slider(value: $camera.beauty.smoothing, in: 0...1, step: 0.01)
+                    .tint(.yellow)
+                    .disabled(!camera.beauty.enabled)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("美白 / 提亮：\(Int(camera.beauty.brightening * 100))%")
+                Slider(value: $camera.beauty.brightening, in: 0...1, step: 0.01)
+                    .tint(.yellow)
+                    .disabled(!camera.beauty.enabled)
+            }
+            Text("只用 iOS 自带 CoreImage，不用收费 SDK。预览里看到的效果就是录出来的效果；关掉开关则完全不处理，画质和原相机一致。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .background(Color(.systemBackground))
+        .cornerRadius(16)
+        .shadow(radius: 12)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 180)
+    }
+
+    // MARK: - 设置面板
+
+    private var settingsPanel: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("提词设置").font(.headline)
+                Spacer()
+                Button("关闭") { showSettings = false }
+                    .font(.subheadline)
+            }
+            Toggle("智能跟读（默认开）", isOn: $followMode)
+                .onChange(of: followMode) { _, newValue in
+                    if newValue {
+                        stopUniformTimer()
+                        follow.startFollowing(sentences: sentences)
+                    } else {
+                        follow.stopFollowing()
+                        startUniformTimerIfNeeded()
+                    }
+                }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("字号：\(Int(fontSize))")
+                Slider(value: $fontSize, in: 24...72, step: 1)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("匀速：\(String(format: "%.1fx", scrollSpeed))（跟读失败时用这个速度）")
+                Slider(value: $scrollSpeed, in: 0.5...2.0, step: 0.1)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("提词背景不透明度：\(Int(backgroundOpacity * 100))%")
+                Slider(value: $backgroundOpacity, in: 0.2...1.0, step: 0.05)
+            }
+            Toggle("镜像模式（配合提词器硬件）", isOn: $mirrorMode)
+            if !follow.statusMessage.isEmpty {
+                Text(follow.statusMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(16)
+        .background(Color(.systemBackground))
+        .cornerRadius(16)
+        .shadow(radius: 12)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 180)
+    }
+
+    // MARK: - 录像：先停跟读放开麦克风，再倒计时，再开录
+
+    private func toggleRecording() {
+        if isRecording {
+            camera.stopRecording()
+            isRecording = false
+            return
+        }
+        // 录像前先停跟读、释放麦克风，避免系统误判“通话中”
+        follow.stopFollowing()
+        stopUniformTimer()
+        currentIndex = 0
+        // 3-2-1 倒计时（用 Task + MainActor，避免 Timer 闭包改不到 @State 的问题）
+        Task { @MainActor in
+            countdown = 3
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            countdown = 2
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            countdown = 1
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            countdown = nil
+            camera.startRecording()
+            isRecording = true
+            // 录像中只按匀速走（麦克风已让给录像，跟读不再抢麦）
+            startUniformTimerIfNeeded()
+        }
+    }
+
+    // MARK: - 匀速滚动（跟读失败时的回落）
+
+    private func startUniformTimerIfNeeded() {
+        stopUniformTimer()
+        guard !sentences.isEmpty, !isPaused else { return }
+        scheduleNextSentence()
+    }
+
+    private func scheduleNextSentence() {
+        guard !isPaused, currentIndex < sentences.count else { return }
+        let sentence = sentences[currentIndex]
+        // 240 字/分钟 = 4 字/秒，再除以速度倍率
+        let seconds = max(1.0, Double(sentence.count) / (4.0 * scrollSpeed))
+        uniformTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { _ in
+            guard !isPaused else { return }
+            if currentIndex < sentences.count - 1 {
+                currentIndex += 1
+                scheduleNextSentence()
+            }
+        }
+    }
+
+    private func stopUniformTimer() {
+        uniformTimer?.invalidate()
+        uniformTimer = nil
+    }
+}
