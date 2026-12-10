@@ -347,6 +347,8 @@ struct RecorderView: View {
         if isRecording {
             camera.stopRecording()
             isRecording = false
+            // 停录后提词也停住，别让匀速定时器继续往后滚
+            stopUniformTimer()
             return
         }
         // 录像前先停跟读、释放麦克风，避免系统误判“通话中”
