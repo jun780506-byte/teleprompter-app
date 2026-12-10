@@ -523,6 +523,39 @@ final class SpeechFollowManager: NSObject, ObservableObject {
         calibrateToMatch(sentenceIndex: candSentence, charIndex: candChar)
     }
 
+    /// 句首前缀对上了几个字：识别文本里出现了这句从第 1 个字开始、
+    /// 连续的一段。允许 1 个字不同（同音字错），要求至少 3 字才算，
+    /// 否则两个字碰巧撞上也会乱跳。只认句首，不认句中——
+    /// 句中常见词在后面好几句里都有，句中对上 2 个字就跳就是乱跳的根源。
+    /// （2026-12-10 补回：上一轮重写 matchRecognizedText 时把这个
+    /// 函数定义误删了，只剩调用，Run #34/#35 因此编不过。）
+    private static func fuzzyPrefixProgress(recognizedTail: String, sentence: String) -> Int {
+        guard !sentence.isEmpty, !recognizedTail.isEmpty else { return 0 }
+        let sentenceChars = Array(sentence)
+        let tailChars = Array(recognizedTail)
+        var best = 0
+        for length in 1...sentenceChars.count {
+            if recognizedTail.contains(String(sentenceChars.prefix(length))) {
+                best = length
+            } else { break }
+        }
+        for tStart in 0..<tailChars.count {
+            var mismatches = 0
+            var length = 0
+            while length < sentenceChars.count, tStart + length < tailChars.count {
+                if sentenceChars[length] != tailChars[tStart + length] {
+                    mismatches += 1
+                    if mismatches > 1 { break }
+                }
+                length += 1
+                if length >= 3, length > best {
+                    best = length
+                }
+            }
+        }
+        return best
+    }
+
     /// 识别文本尾部和稿子这句的“最长公共子串”能推进到句内第几个字。
     /// 返回 p 表示：识别文本里出现了这句从第 p1 个字开始、到第 p 个字
     /// 的一段（p1 可以不是 0），读到的位置就是 p。
