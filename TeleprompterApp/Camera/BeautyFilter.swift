@@ -26,7 +26,38 @@ struct BeautySettings: Equatable {
     static let `default` = BeautySettings(enabled: true, intensity: 0.5, smoothing: 0.6, brightening: 0.5)
 }
 
+// MARK: - 背景虚化设置（免费方案：iOS Vision 人像分割）
+//
+// 诚实说明：这不是真单反光学虚化。做法是 Vision 把人抠出来（mask），
+// 只把背景高斯模糊，人保持清晰。免费、系统自带、不联网。
+// 限制：边缘可能有点毛边；分割每帧做很耗 CPU，所以只隔帧更新 mask，
+// 还是觉得卡就关掉开关，关掉就是原画，一点不受影响。
+struct BackgroundBlurSettings: Equatable {
+    /// 总开关，默认关
+    var enabled: Bool = false
+    /// 虚化强度 0...1，默认 0.5
+    var intensity: Float = 0.5
+
+    static let off = BackgroundBlurSettings(enabled: false, intensity: 0)
+    static let `default` = BackgroundBlurSettings(enabled: false, intensity: 0.5)
+}
+
 enum BeautyFilter {
+    /// 背景虚化：mask 里白色是人、黑色是背景。CIBlendWithMask 让
+    /// 白色区域显示清晰原图、黑色区域显示模糊图，人清晰、背景虚化。
+    static func applyBackgroundBlur(to image: CIImage, mask: CIImage?, intensity: Float) -> CIImage {
+        guard intensity > 0.001, let mask else { return image }
+        let blurred = image
+            .clampedToExtent()
+            .applyingGaussianBlur(sigma: Double(6.0 + 14.0 * intensity))
+            .cropped(to: image.extent)
+        guard let blend = CIFilter(name: "CIBlendWithMask") else { return image }
+        blend.setValue(image, forKey: kCIInputImageKey)
+        blend.setValue(blurred, forKey: kCIInputBackgroundImageKey)
+        blend.setValue(mask, forKey: kCIInputMaskImageKey)
+        return blend.outputImage ?? image
+    }
+
     /// 对一帧 CIImage 应用美颜。enabled 为 false 或 intensity 为 0 时原样返回，
     /// 不做任何拷贝，录像和预览都不受影响。
     static func apply(to image: CIImage, settings: BeautySettings) -> CIImage {
