@@ -27,9 +27,11 @@ import Speech
 //     索引 ScriptSentence{startOffset,endOffset}，统一用
 //     [Character] 下标，不混 String.count / UTF-16 / UTF-8。
 //     识别文本先规范化，再做滚动窗口 + 最长公共连续匹配 + 容 1 字错，
-//     只在当前确认位置附近窗口（前 20 字、后 80 字）找匹配，
-//     匹配长度 >= 5、置信度 >= 0.75、位置只往前、单次跳跃 <= 30 字
-//     才接受，否则拒绝。
+//     只在当前确认位置附近窗口（前 20 字、后 120 字）找匹配，
+//     匹配长度 >= 5、置信度 >= 0.75、位置只往前；单次跳跃 <= 30 字
+//     直接接受，大跳要看是不是从确认位置连续接上的（置信度
+//     >= 0.9 且匹配从确认位置附近连续覆盖过来），是就接受、
+//     不是才拒绝——识别滞后几秒回来一大段是正常情况，不是乱跳。
 //   SpeechRateEstimator（本文件内）：语速用识别 segment 的
 //     timestamp/duration（音频时间）计算，保存最近 3~5 秒 segment，
 //     去重、低置信度过滤，用新增稳定字符 / 音频时间差，中值滤波。
@@ -63,16 +65,19 @@ enum ScriptAligner {
         return result
     }
 
-    /// 在 confirmed 附近窗口（前 20 字、后 80 字）里找识别尾部和
+    /// 在 confirmed 附近窗口（前 20 字、后 120 字）里找识别尾部和
     /// 稿件的最长公共连续匹配（容 1 字错，同音字错不卡死）。
     /// 返回匹配在全局稿件里的结束位置、匹配长度、置信度。
     /// 匹配长度 >= 5 且置信度 >= 0.75 才算对上，否则返回 nil。
-    /// 位置只由调用方决定是否接受（只往前、单次跳跃 <= 30 字）。
+    /// 位置只由调用方决定是否接受（只往前；单次跳跃 <= 30 字直接
+    /// 接受，大跳要看是不是从确认位置连续接上的，见 alignAndConfirm）。
+    /// 窗口后沿 120 字：识别滞后几秒回来一大段时，匹配终点可能
+    /// 在确认位置 80 字以外，窗口太窄会直接对不上。
     static func align(recognizedTail: [Character],
                       globalChars: [Character],
                       confirmed: Int) -> (position: Int, length: Int, confidence: Double)? {
         let windowStart = max(0, confirmed - 20)
-        let windowEnd = min(globalChars.count, confirmed + 80)
+        let windowEnd = min(globalChars.count, confirmed + 120)
         guard windowEnd > windowStart, !recognizedTail.isEmpty else { return nil }
         var bestLength = 0
         var bestEnd = confirmed
@@ -140,7 +145,9 @@ struct SpeechRateEstimator {
             let dp = samples[i].position - samples[i - 1].position
             // 只用新增稳定字符 / 音频时间差：dt 太短不算，单次
             // 推进过大（跳跃）不算，位置倒退不算。
-            if dt >= 0.5, dp > 0, dp <= 30 {
+            // 上限放宽到 60 字：滞后回来一次确认推进 40 多字是正常
+            // 的连续文本，不是乱跳，语速里也要算上它。
+            if dt >= 0.5, dp > 0, dp <= 60 {
                 rates.append(dp / dt)
             }
         }
@@ -148,7 +155,7 @@ struct SpeechRateEstimator {
         if let first = samples.first, let last = samples.last {
             let dt = last.audioTime - first.audioTime
             let dp = last.position - first.position
-            if dt >= 1.0, dp > 0, dp <= 60 {
+            if dt >= 1.0, dp > 0, dp <= 120 {
                 rates.append(dp / dt)
             }
         }
@@ -219,8 +226,12 @@ final class SpeechFollowManager: NSObject, ObservableObject {
     /// 切换来源必须重建 request/task，不能复用。
     private enum AudioSource { case mic, capture }
     private var audioSource: AudioSource = .mic
-    /// 看门狗：每 2 秒看一眼，超过 10 秒没“新”识别结果才考虑重启。
+    /// 看门狗：每 2 秒看一眼，超过 6 秒没“新”识别结果才考虑重启。
     /// 只在任务真的可能死了时重启，单纯静音不算死。
+    /// （Run #50 查账：4 秒没新识别、重启 0 次不是看门狗坏了，
+    /// 是阈值 10 秒还没到；这次收到 6 秒，让真卡死时早点恢复。
+    /// 用户停顿想词 6 秒也会触发一次重启，但重启不重置位置、
+    /// 保留 preservedTail，续着读，代价只是一次重建。）
     private var watchdogTimer: Timer?
     /// 显示平滑定时器：每 0.1 秒把 display 向 predicted 追赶。
     private var displayTimer: Timer?
@@ -295,9 +306,24 @@ final class SpeechFollowManager: NSObject, ObservableObject {
     func feedAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         guard usingExternalAudio, let request = recognitionRequest else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
-        let duration = CMSampleBufferGetDuration(sampleBuffer).seconds
-        if duration > 0, duration < 1.0 {
-            taskAudioSeconds += duration
+        // 累计音频秒数（Run #50 真机：50.5 秒了音频还是 0.0s，
+        // PTS 却在走，语速和“几秒没识别”的判断都跟着错）。
+        // 根因：采集音频缓冲的 CMSampleBufferGetDuration 常为无效值，
+        // 旧代码只认它，累加永远是 0。
+        // 三档回落，只计一次：采样点数/采样率 -> duration -> PTS 差值。
+        var frameDuration = CMSampleBufferGetDuration(sampleBuffer).seconds
+        if !(frameDuration > 0 && frameDuration < 1.0),
+           let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+           let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc),
+           asbd.pointee.mSampleRate > 0 {
+            let fromSamples = Double(CMSampleBufferGetNumSamples(sampleBuffer)) / asbd.pointee.mSampleRate
+            if fromSamples > 0 && fromSamples < 1.0 { frameDuration = fromSamples }
+        }
+        if frameDuration > 0, frameDuration < 1.0 {
+            taskAudioSeconds += frameDuration
+        } else if lastAudioPTS > 0, pts > lastAudioPTS, pts - lastAudioPTS < 1.0 {
+            // PTS 是绝对时间（20 万秒量级），差值才是帧长。
+            taskAudioSeconds += pts - lastAudioPTS
         }
         lastAudioPTS = pts
         request.appendAudioSampleBuffer(sampleBuffer)
@@ -509,8 +535,13 @@ final class SpeechFollowManager: NSObject, ObservableObject {
         recognizedText = text
         // 音频时间：segment 的 timestamp/duration 是音频时间轴，
         // 不是回调到达的墙钟时间。没有 segment 就用该任务累计的
-        // 音频秒数（录像链路按 PTS 累加）。
-        let audioTime = result.bestTranscription.segments.last.map { $0.timestamp + $0.duration } ?? taskAudioSeconds
+        // 音频秒数（录像链路按 PTS/采样点数累加）。
+        // Run #50 真机：segment 时间经常是 0（空 segment 或刚起步），
+        // 而旧代码只认 segment，诊断“音频 0.0s”、语速估算也跟着
+        // 停在默认值 4.0 字/秒。取两者的最大值：哪个在走就信哪个，
+        // 两个都不走时才停在 0。
+        let segmentTime = result.bestTranscription.segments.last.map { $0.timestamp + $0.duration } ?? 0
+        let audioTime = max(segmentTime, taskAudioSeconds)
         // 只有文本真的变了才算“新识别结果”：partial 是累计文本，
         // 系统会反复回放同一段旧文本，旧代码每次回调都刷新时间、
         // 还拿总长度去算语速，语速就是这么爆表的。
@@ -569,22 +600,69 @@ final class SpeechFollowManager: NSObject, ObservableObject {
         lastMatchConfidence = match.confidence
         // 位置只往前。
         guard match.position > confirmedPosition else { return }
-        // 单次跳跃 <= 30 字才接受，否则拒绝（比如重启后文本从头
-        // 开始认、子串在后面好几句里都对得上，一次飞 5 句就是假信号）。
+        // 单次跳跃：<= 30 字直接接受；> 30 字不能一刀切拒绝——
+        // Run #50 真机：确认 92、匹配 @109+25=134，跳 42 字、置信度
+        // 0.96，照旧规则被拒，高亮就卡死在 92 不动了。而这 42 字
+        // 是“识别滞后 4 秒回来一大段”的正常情况，不是乱跳。
+        // 分两档放行，都要求高置信度 + 从确认位置连续接上：
+        //   A) 尾部匹配本身就是从确认位置附近连续开始的
+        //      （匹配起点 <= 确认位置 + 2），置信度 >= 0.9：接受。
+        //   B) 尾部匹配起点在确认位置后面（滞后回来时尾部只剩后
+        //      半段，起点 109 在确认 92 后面 17 字）：拿更长的识别
+        //      文本（后 160 字）重对一次。长文本如果从确认位置
+        //      附近连续覆盖到新位置（匹配起点 <= 确认位置 + 5，
+        //      且覆盖了确认位置），就是滞后回来的连续文本，接受；
+        //      真乱跳（跳到不相干的句子）长文本对不上起点，照样拒绝。
         let jump = match.position - confirmedPosition
-        guard jump <= 30 else {
+        if jump > 30 {
+            let matchStart = match.position - match.length
+            let directContinuation = matchStart <= confirmedPosition + 2
+                && match.confidence >= 0.90
+            if directContinuation {
+                acceptMatch(match, audioTime: audioTime)
+                return
+            }
+            if let longMatch = longContinuationMatch(normalizedText: normalizedText) {
+                acceptMatch(longMatch, audioTime: audioTime)
+                return
+            }
             lastStopReason = "识别跳跃 \(jump) 字 > 30，已拒绝"
             return
         }
+        acceptMatch(match, audioTime: audioTime)
+    }
+
+    /// 用更长的识别文本（后 160 字，基本是本任务至今的全文）重对一次，
+    /// 只认“从确认位置连续接上”的大跳：匹配起点 <= 确认位置 + 5
+    /// （匹配段覆盖了确认位置，或紧挨着它开始）、置信度 >= 0.9、
+    /// 长度 >= 10。起点远在确认位置后面的，一律不认——那才是真乱跳。
+    private func longContinuationMatch(normalizedText: String) -> (position: Int, length: Int, confidence: Double)? {
+        let longTail = Array(normalizedText.suffix(160))
+        guard let match = ScriptAligner.align(recognizedTail: longTail,
+                                              globalChars: globalChars,
+                                              confirmed: confirmedPosition) else { return nil }
+        let matchStart = match.position - match.length
+        guard match.position > confirmedPosition,
+              matchStart <= confirmedPosition + 5,
+              match.confidence >= 0.90,
+              match.length >= 10 else { return nil }
+        return match
+    }
+
+    /// 确认一次对齐：推进 confirmed、刷新预测/语速/诊断，清掉停的原因。
+    private func acceptMatch(_ match: (position: Int, length: Int, confidence: Double),
+                             audioTime: Double) {
+        lastMatchStart = match.position - match.length
+        lastMatchLength = match.length
+        lastMatchConfidence = match.confidence
         confirmedPosition = match.position
         lastConfirmTime = Date()
+        lastStopReason = ""
         predictedPosition = Double(confirmedPosition)
         // 语速：新增稳定字符 / 音频时间差，中值滤波，夹在 2~8 字/秒。
         rateEstimator.add(audioTime: audioTime, position: Double(confirmedPosition))
         estimatedCharsPerSecond = rateEstimator.rate
         measuredWordsPerMinute = min(360.0, max(120.0, rateEstimator.rate * 60.0))
-        _ = isFinal
-        _ = sourceName
     }
 
     /// 诊断日志：每次识别回调记一行。只保留最近 50 行在内存里，
@@ -639,13 +717,31 @@ final class SpeechFollowManager: NSObject, ObservableObject {
         watchdogTimer?.invalidate()
         watchdogTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self, self.followingActive, self.isListening else { return }
-            // 10 秒没“新”识别结果才重启：用户停顿想词是常事，
+            // 6 秒没“新”识别结果才重启：用户停顿想词是常事，
             // 4 秒就重启会把任务反复拆了又建。重启也不重置位置，
             // 保留 preservedTail，续着读。注意用 lastNewResultTime：
             // 系统反复回放旧文本不算新，不能靠它续命。
-            if Date().timeIntervalSince(self.lastNewResultTime) > 10.0 {
-                self.lastStopReason = "10 秒没新识别结果"
+            if Date().timeIntervalSince(self.lastNewResultTime) > 6.0 {
+                self.lastStopReason = "6 秒没新识别结果"
                 self.scheduleRestart(delay: 0.1, isError: false)
+                return
+            }
+            // 进度看门狗：识别文本一直在来、位置却 8 秒没推进
+            // （反复被拒、高亮卡住——就是 Run #50 的样子），
+            // 先用最近全文再对一次长尾，还对不上才重启任务。
+            // 用户光停顿想词时不会触发：那时新文本也不来。
+            if Date().timeIntervalSince(self.lastConfirmTime) > 8.0,
+               Date().timeIntervalSince(self.lastNewResultTime) <= 8.0,
+               !self.taskRecognizedText.isEmpty {
+                let normalized = ScriptAligner.normalize(self.taskRecognizedText)
+                self.alignAndConfirm(normalizedText: normalized,
+                                     audioTime: self.taskAudioSeconds,
+                                     isFinal: false,
+                                     sourceName: self.audioSource == .capture ? "录像音频" : "麦克风")
+                if Date().timeIntervalSince(self.lastConfirmTime) > 8.0 {
+                    self.lastStopReason = "8 秒位置没推进"
+                    self.scheduleRestart(delay: 0.1, isError: false)
+                }
             }
         }
     }
@@ -684,6 +780,11 @@ final class SpeechFollowManager: NSObject, ObservableObject {
         }
         lastRestartTime = Date()
         followState = "重启识别中…"
+        // 新任务给一个全新的静默宽限：不重置的话，看门狗下次
+        // tick（2 秒后）看到 lastNewResultTime 还是 6 秒前，
+        // 会立刻又排一次重启，死循环每 2 秒拆建一次任务。
+        // lastConfirmTime 不重置：位置没推进就是没推进，别假装有进度。
+        lastNewResultTime = Date()
         // 只拆旧任务、重置该任务累计量，不动全局稿件进度和语速。
         teardownRecognitionTask()
         resetTaskAccumulators()
@@ -758,8 +859,13 @@ final class SpeechFollowManager: NSObject, ObservableObject {
                     if self.displayPosition < 0 { self.displayPosition = 0 }
                     if self.displayPosition > self.predictedPosition { self.displayPosition = self.predictedPosition }
                 } else {
+                    // 分步追上去：差距越大追得越快，不然一次确认跳了
+                    // 40 字、按 5 字/秒要追 8 秒，用户看着还是“不跟”。
+                    // 差距 > 30 字按 20 字/秒追（42 字约 2 秒追上），
+                    // > 10 字按 10 字/秒，小差距仍按 5 字/秒平滑。
                     var step = diff * 0.35
-                    step = min(step, 0.5) // 最大追赶速度 5 字/秒 × 0.1 秒
+                    let maxStep: Double = diff > 30 ? 2.0 : (diff > 10 ? 1.0 : 0.5)
+                    step = min(step, maxStep)
                     self.displayPosition += step
                 }
             }
