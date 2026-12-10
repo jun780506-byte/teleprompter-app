@@ -1,5 +1,6 @@
 name: Build unsigned IPA
 
+
 # 用途：在 GitHub 的 macOS 机器上编译出未签名 IPA（.ipa 文件）。
 # 本机是 Linux，没有 Xcode，所以不能在本机编译；推到 GitHub 后 Actions 会自动跑。
 # 产物是未签名 IPA，需要再用 Zeus / SideStore / Sideloadly 等工具
@@ -18,9 +19,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Select Xcode 16
+      - name: Select default Xcode
         run: |
-          sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer || sudo xcode-select -s /Applications/Xcode_16.app/Contents/Developer || xcodebuild -version
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer || true
           xcodebuild -version
 
       - name: Build archive (unsigned)
