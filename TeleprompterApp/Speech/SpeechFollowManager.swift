@@ -41,10 +41,9 @@ private var engineSuspended = false
 func setEngineSuspended(_ value: Bool) {
 engineSuspended = value
 }
-/// 防跳确认：同一个目标句要连续两次识别都对上才推进，避免识别抖动乱跳
-private var pendingIndex: Int?
-private var pendingCount = 0
-
+/// 句内当前读到的字数（归一化后的字符数，去标点），供逐字高亮用。
+/// 只在当前句内有效；换句时清零。估不准时宁可少报，也不要乱跳。
+@Published var currentCharIndex: Int = 0
 var isAvailable: Bool {
 SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) != nil
 }
@@ -78,8 +77,7 @@ self.followStartTime = Date()
 self.lastMatchTime = Date()
 self.usingExternalAudio = false
 self.engineSuspended = false
-self.pendingIndex = nil
-self.pendingCount = 0
+self.currentCharIndex = 0
 
 SFSpeechRecognizer.requestAuthorization { [weak self] status in
 DispatchQueue.main.async {
@@ -151,8 +149,6 @@ audioEngine.stop()
 audioEngine.inputNode.removeTap(onBus: 0)
 }
 usingExternalAudio = false
-pendingIndex = nil
-pendingCount = 0
 recognitionRequest?.endAudio()
 recognitionTask?.cancel()
 recognitionRequest = nil
@@ -172,75 +168,68 @@ private func matchRecognizedText(_ text: String) {
 let normalized = Self.normalize(text)
 guard !normalized.isEmpty, !normalizedSentences.isEmpty else { return }
 
-// 策略：从当前句开始往后最多看 5 句，找识别文本尾部和哪句重叠最多。
-// 读错一两个字不怕（用包含/前缀匹配），跳了一句也能直接跳过去重新定位。
+// 灵敏度调高（2026-12-10 真机反馈：上一轮防跳做过头，3 个字 +
+// 确认两次才推，跟不上他说话）：
+// 1) 对上 2 个字就推进，同一句内对上 1 个字也更新逐字位置；
+// 2) 取消“确认两次才推”，识别一出结果就立刻更新，不等下一轮；
+// 3) 往前看 8 句、识别尾部取 80 字，读得快、跳了一句也能跟上。
+// 防乱跳只留两道底线：一次最多推一句（除非整句都对上了），
+// 且目标句必须是识别文本里真实出现的该句开头，不是随便两个字。
 let startIndex = min(currentSentenceIndex, normalizedSentences.count - 1)
+let tail = String(normalized.suffix(80))
 var bestIndex = currentSentenceIndex
 var bestScore = 0
-for offset in 0..<min(5, normalizedSentences.count - startIndex) {
+for offset in 0..<min(8, normalizedSentences.count - startIndex) {
 let index = startIndex + offset
-let score = Self.matchScore(recognized: normalized, sentence: normalizedSentences[index])
+let score = Self.prefixMatchLength(recognizedTail: tail, sentence: normalizedSentences[index])
 if score > bestScore {
 bestScore = score
 bestIndex = index
 }
 }
-// 灵活跟语速、防跳的推进规则：
-// 1) 至少连续对上 3 个字才推进（原来 2 个字太灵敏，识别抖动就乱跳）；
-// 2) 一次最多推一句，除非整句都对上了（跳句是真跳过了）；
-// 3) 同一个目标句要连续两次识别都对上才推进，避免一次误识别就跳走。
-// 这样说快它快（识别一到就推）、说慢它慢（没新识别就不推），不抢跑也不卡住。
-let threshold = 3
-guard bestScore >= threshold else {
-pendingIndex = nil
-pendingCount = 0
+// 同一句内的逐字位置：哪怕没推到下一句，也先把当前句读到的字数报出去，
+// 高亮马上跟着走，不等换句。
+if bestIndex == currentSentenceIndex {
+let progress = Self.prefixMatchLength(recognizedTail: tail, sentence: normalizedSentences[currentSentenceIndex])
+if progress > 0 {
+currentCharIndex = min(progress, normalizedSentences[currentSentenceIndex].count)
+matchedCharacterCount += 1
+lastMatchTime = Date()
+}
 return
 }
+guard bestScore >= 2 else { return }
 var targetIndex = bestIndex
 if targetIndex > currentSentenceIndex + 1,
    bestScore < normalizedSentences[targetIndex].count {
 targetIndex = currentSentenceIndex + 1
 }
-if targetIndex != currentSentenceIndex {
-if pendingIndex == targetIndex {
-pendingCount += 1
-} else {
-pendingIndex = targetIndex
-pendingCount = 1
-}
-guard pendingCount >= 2 else { return }
-pendingIndex = nil
-pendingCount = 0
 currentSentenceIndex = targetIndex
+// 换句后逐字位置要在新句里重新算（被截到只推一句时，bestScore 是
+// 更后面那句的分数，不能直接拿来当新句的已读字数，否则高亮会乱跳）
+let targetProgress = Self.prefixMatchLength(recognizedTail: tail, sentence: normalizedSentences[targetIndex])
+if targetProgress >= normalizedSentences[targetIndex].count {
+currentCharIndex = 0
+} else {
+currentCharIndex = targetProgress
+}
 matchedCharacterCount += bestScore
 lastMatchTime = Date()
-} else {
-pendingIndex = nil
-pendingCount = 0
-matchedCharacterCount += 1
-lastMatchTime = Date()
-}
 _ = lastMatchTime
 }
 
-private static func matchScore(recognized: String, sentence: String) -> Int {
-// 识别文本的尾部 40 字里，和该句开头连续相同的字数
-let tail = String(recognized.suffix(40))
-var score = 0
-for (a, b) in zip(tail, sentence) {
-if a == b { score += 1} else { break}
+/// 该句开头连续多少个字出现在识别文本尾部（最长前缀匹配）。
+/// 比如识别尾部是“…今天天气很好”，句是“天气很好我们出门”，返回 4。
+/// 识别抖动、读错一两个字时，前面连续对上的部分照样能算出来，灵敏度高。
+private static func prefixMatchLength(recognizedTail: String, sentence: String) -> Int {
+guard !sentence.isEmpty, !recognizedTail.isEmpty else { return 0 }
+if recognizedTail.contains(sentence) { return sentence.count }
+var best = 0
+for length in 1...sentence.count {
+let prefix = String(sentence.prefix(length))
+if recognizedTail.contains(prefix) { best = length } else { break }
 }
-// 兜底：整句出现在识别文本里也算对上
-if score == 0, !sentence.isEmpty, normalizedContains(recognized, sentence) {
-return sentence.count
-}
-return score
-}
-
-private static func normalizedContains(_ text: String, _ sentence: String) -> Bool {
-// 句子的前 6 个字连续出现在识别文本里
-let prefix = String(sentence.prefix(6))
-return prefix.count >= 4 && text.contains(prefix)
+return best
 }
 
 /// 归一化：去掉标点、空格，统一全半角，方便中文匹配
