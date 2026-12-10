@@ -28,12 +28,36 @@ private var normalizedSentences: [String] = []
 private var lastMatchTime = Date()
 private var matchedCharacterCount = 0
 private var followStartTime: Date?
+/// 录像中用录像音频流喂识别（不用 AVAudioEngine 抢麦克风）。
+/// 切到这路后，AVAudioEngine 已停，只往同一个 recognitionRequest 里喂音频。
+private var usingExternalAudio = false
+/// 防跳确认：同一个目标句要连续两次识别都对上才推进，避免识别抖动乱跳
+private var pendingIndex: Int?
+private var pendingCount = 0
 
 var isAvailable: Bool {
 SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) != nil
 }
 
 // MARK: - 启动 / 停止
+
+/// 录像开始时调用：把跟读从 AVAudioEngine 麦克风切到录像音频流。
+/// 识别任务和 request 都不重建，当前句也不重置，只是换个音频来源，
+/// 所以录像中跟读不断，继续按实际语速跟（说快它快、说慢它慢）。
+func switchToExternalAudio() {
+guard recognitionRequest != nil else { return }
+audioEngine.stop()
+audioEngine.inputNode.removeTap(onBus: 0)
+usingExternalAudio = true
+statusMessage = "录像中跟读：按你的语速跟。"
+}
+
+/// 录像音频流的回调入口：CameraManager 把 AVCaptureAudioDataOutput
+/// 收到的每一帧转成 PCM 音频块后调这里，喂给同一个识别任务。
+func feedAudioBuffer(_ buffer: AVAudioPCMBuffer) {
+guard usingExternalAudio else { return }
+recognitionRequest?.append(buffer)
+}
 
 func startFollowing(sentences: [String]) {
 self.sentences = sentences
@@ -42,6 +66,9 @@ self.currentSentenceIndex = 0
 self.matchedCharacterCount = 0
 self.followStartTime = Date()
 self.lastMatchTime = Date()
+self.usingExternalAudio = false
+self.pendingIndex = nil
+self.pendingCount = 0
 
 SFSpeechRecognizer.requestAuthorization { [weak self] status in
 DispatchQueue.main.async {
@@ -100,20 +127,25 @@ statusMessage = "跟读中：读到哪，词就滚到哪。"
 }
 
 /// 停止跟读并彻底释放麦克风。
-/// 重要：进画中画 / 开始录像前必须先调这个，否则 iOS 会认为还在通话，
-/// 原相机或本 App 录像可能被系统拦住（之前网页版就踩过这个坑）。
+/// 录像中切到外部音频流时，AVAudioEngine 早就停了，这里不再重复停它。
 func stopFollowing() {
+if !usingExternalAudio {
 audioEngine.stop()
 audioEngine.inputNode.removeTap(onBus: 0)
+}
+usingExternalAudio = false
+pendingIndex = nil
+pendingCount = 0
 recognitionRequest?.endAudio()
 recognitionTask?.cancel()
 recognitionRequest = nil
 recognitionTask = nil
 isListening = false
-// 测速：用已匹配字数 / 用时估算语速
+// 测速：用已匹配字数 / 用时估算语速，夹在 120~360 字/分钟之间，
+/// 供录像回落到匀速时用（不再用固定 240 字/分钟）
 if let start = followStartTime, matchedCharacterCount > 0 {
 let minutes = max(0.05, Date().timeIntervalSince(start) / 60.0)
-measuredWordsPerMinute = Double(matchedCharacterCount) / minutes
+measuredWordsPerMinute = min(360.0, max(120.0, Double(matchedCharacterCount) / minutes))
 }
 }
 
@@ -136,12 +168,38 @@ bestScore = score
 bestIndex = index
 }
 }
-// 至少连续对上 2 个字才推进，避免误触发乱跳
-if bestScore >= 2, bestIndex != currentSentenceIndex {
-currentSentenceIndex = bestIndex
+// 灵活跟语速、防跳的推进规则：
+// 1) 至少连续对上 3 个字才推进（原来 2 个字太灵敏，识别抖动就乱跳）；
+// 2) 一次最多推一句，除非整句都对上了（跳句是真跳过了）；
+// 3) 同一个目标句要连续两次识别都对上才推进，避免一次误识别就跳走。
+// 这样说快它快（识别一到就推）、说慢它慢（没新识别就不推），不抢跑也不卡住。
+let threshold = 3
+guard bestScore >= threshold else {
+pendingIndex = nil
+pendingCount = 0
+return
+}
+var targetIndex = bestIndex
+if targetIndex > currentSentenceIndex + 1,
+   bestScore < normalizedSentences[targetIndex].count {
+targetIndex = currentSentenceIndex + 1
+}
+if targetIndex != currentSentenceIndex {
+if pendingIndex == targetIndex {
+pendingCount += 1
+} else {
+pendingIndex = targetIndex
+pendingCount = 1
+}
+guard pendingCount >= 2 else { return }
+pendingIndex = nil
+pendingCount = 0
+currentSentenceIndex = targetIndex
 matchedCharacterCount += bestScore
 lastMatchTime = Date()
-} else if bestScore >= 2 {
+} else {
+pendingIndex = nil
+pendingCount = 0
 matchedCharacterCount += 1
 lastMatchTime = Date()
 }
