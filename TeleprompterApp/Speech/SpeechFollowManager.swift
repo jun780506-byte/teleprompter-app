@@ -31,6 +31,16 @@ private var followStartTime: Date?
 /// 录像中用录像音频流喂识别（不用 AVAudioEngine 抢麦克风）。
 /// 切到这路后，AVAudioEngine 已停，只往同一个 recognitionRequest 里喂音频。
 private var usingExternalAudio = false
+/// 暂停启动 AVAudioEngine：点录像时跟读还没启动（语音识别授权还在
+/// 走流程），授权回调晚到、录像已经开始了，这时绝不能再启动引擎
+/// 抢麦克风——否则引擎和录像两路音频同时喂给同一个识别任务，
+/// 识别就乱了。停录后 startFollowing 会把它清掉，重新用麦克风跟读。
+private var engineSuspended = false
+
+/// 录像时调用：阻止还没完成的授权回调在录像中途启动 AVAudioEngine。
+func setEngineSuspended(_ value: Bool) {
+engineSuspended = value
+}
 /// 防跳确认：同一个目标句要连续两次识别都对上才推进，避免识别抖动乱跳
 private var pendingIndex: Int?
 private var pendingCount = 0
@@ -67,6 +77,7 @@ self.matchedCharacterCount = 0
 self.followStartTime = Date()
 self.lastMatchTime = Date()
 self.usingExternalAudio = false
+self.engineSuspended = false
 self.pendingIndex = nil
 self.pendingCount = 0
 
@@ -86,6 +97,12 @@ private func beginRecognition() {
 guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")),
 recognizer.isAvailable else {
 statusMessage = "语音识别当前不可用，已自动切到匀速模式。"
+return
+}
+// 录像已经开始、跟读还没启动时，授权回调晚到了也不启动引擎，
+// 避免引擎和录像两路音频同时喂识别；录像中用匀速回落顶着。
+guard !engineSuspended else {
+statusMessage = "录像中跟读暂不可用，已按你的语速匀速滚动。"
 return
 }
 self.recognizer = recognizer
