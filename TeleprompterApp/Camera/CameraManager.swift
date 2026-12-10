@@ -3,6 +3,7 @@ import CoreImage
 import MetalKit
 import Photos
 import UIKit
+import Vision
 
 // MARK: - 相机 + 录像管理器
 //
@@ -27,6 +28,14 @@ final class CameraManager: NSObject, ObservableObject {
 
     /// 美颜设置。RecorderView 的滑块直接改这里，预览和录像共用同一份。
     @Published var beauty = BeautySettings.default
+
+    /// 背景虚化设置（Vision 人像分割，默认关）。预览和录像共用同一份。
+    @Published var backgroundBlur = BackgroundBlurSettings.default
+
+    /// 录像音频流回调：录像时跟读不用 AVAudioEngine 抢麦克风，
+    /// 而是直接拿 AVCaptureAudioDataOutput 的音频帧喂给语音识别。
+    /// RecorderView 在开录时把它接上，停录时断开。
+    var onAudioBuffer: ((AVAudioPCMBuffer) -> Void)?
 
     enum VideoQuality: String, CaseIterable, Identifiable {
         case hd1080p = "1080p"
@@ -63,6 +72,18 @@ final class CameraManager: NSObject, ObservableObject {
     private var recordingURL: URL?
     private var sessionStartTime: CMTime?
     private var isWriting = false
+
+    /// 背景虚化用人像分割：只隔 3 帧更新一次 mask（每帧做太耗 CPU，
+    /// 会卡、发热），中间帧复用上一次的 mask。mask 和原图是同一帧
+    /// 的像素缓冲对齐的，预览镜像是在画的时候才翻转的，两边一起翻，
+    /// 所以 mask 不会错位。
+    private lazy var personSegmentationRequest: VNGeneratePersonSegmentationRequest = {
+        let request = VNGeneratePersonSegmentationRequest()
+        request.qualityLevel = .balanced
+        return request
+    }()
+    private var cachedPersonMask: CIImage?
+    private var videoFrameCounter = 0
     /// 正在停止录像：stopRecording 一开始就置位，视频/音频回调看到它就
     /// 立刻丢弃帧，不再往 writer 里 append；随后 stopRecording 会等
     /// 已在途的帧排空，才调 finishWriting。
@@ -360,7 +381,26 @@ final class CameraManager: NSObject, ObservableObject {
         // 1) 先取当前美颜设置（主线程改滑块，这里只读）
         let beauty = self.beauty
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let filtered = BeautyFilter.apply(to: ciImage, settings: beauty)
+        var filtered = BeautyFilter.apply(to: ciImage, settings: beauty)
+
+        // 1.5) 背景虚化（开关默认关）：用人像分割抠出人，只模糊背景。
+        // 分割只隔 3 帧更新一次 mask，中间帧复用；分割失败就用上一次
+        // 的 mask，实在没有 mask 就不虚化，不影响正常录像。
+        if backgroundBlur.enabled, backgroundBlur.intensity > 0.001 {
+            videoFrameCounter += 1
+            if videoFrameCounter % 3 == 0 {
+                let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
+                try? handler.perform([personSegmentationRequest])
+                if let observation = personSegmentationRequest.results?.first as? VNPixelBufferObservation {
+                    let maskBuffer = observation.pixelBuffer
+                    let mask = CIImage(cvPixelBuffer: maskBuffer)
+                    let scaleX = filtered.extent.width / mask.extent.width
+                    let scaleY = filtered.extent.height / mask.extent.height
+                    cachedPersonMask = mask.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+                }
+            }
+            filtered = BeautyFilter.applyBackgroundBlur(to: filtered, mask: cachedPersonMask, intensity: backgroundBlur.intensity)
+        }
 
         // 2) 预览：把美颜后的图交给 Metal 预览视图（每帧都刷新，用户看到的就是带美颜的）
         if let previewView {
@@ -398,10 +438,48 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     private func processAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+        // 录像音频流喂跟读：开录时 RecorderView 把 onAudioBuffer 接上，
+        // 这里把每一帧音频转成 PCM 块交给语音识别，跟读就不用
+        // AVAudioEngine 再抢麦克风，录像中也能按实际语速跟。
+        // 正在停止时不喂，避免喂给已经收尾的识别任务。
+        if !isStopping, let handler = onAudioBuffer,
+           let pcmBuffer = pcmBuffer(from: sampleBuffer) {
+            handler(pcmBuffer)
+        }
         guard !isStopping, isRecording, isWriting, let writer = assetWriter,
               let audioInput = audioWriterInput,
               writer.status == .writing, audioInput.isReadyForMoreMediaData else { return }
         audioInput.append(sampleBuffer)
+    }
+
+    /// 把 AVCaptureAudioDataOutput 的音频帧转成 AVAudioPCMBuffer，
+    /// 供 SFSpeechRecognizer 用。采集到的一般是 16 位 PCM 单声道。
+    private func pcmBuffer(from sampleBuffer: CMSampleBuffer) -> AVAudioPCMBuffer? {
+        guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc),
+              let audioFormat = AVAudioFormat(streamDescription: asbd) else { return nil }
+        let frameCount = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
+        guard frameCount > 0,
+              let pcmBuffer = AVAudioPCMBuffer(pcmFormat: audioFormat, frameCapacity: frameCount) else { return nil }
+        pcmBuffer.frameLength = frameCount
+        var blockBuffer: CMBlockBuffer?
+        var audioBufferList = AudioBufferList(
+            mNumberBuffers: 1,
+            mBuffers: AudioBuffer(mNumberChannels: 0, mDataByteSize: 0, mData: nil))
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, nil, &audioBufferList,
+            MemoryLayout<AudioBufferList>.size, nil, nil, 0, &blockBuffer)
+        guard status == noErr,
+              let src = audioBufferList.mBuffers.mData else { return nil }
+        let byteCount = Int(audioBufferList.mBuffers.mDataByteSize)
+        if let dst = pcmBuffer.int16ChannelData {
+            memcpy(dst[0], src, min(byteCount, Int(frameCount) * MemoryLayout<Int16>.size * Int(audioFormat.channelCount)))
+        } else if let dst = pcmBuffer.floatChannelData {
+            memcpy(dst[0], src, min(byteCount, Int(frameCount) * MemoryLayout<Float>.size * Int(audioFormat.channelCount)))
+        } else {
+            return nil
+        }
+        return pcmBuffer
     }
 }
 
