@@ -20,10 +20,15 @@ struct RecorderView: View {
     @State private var scrollSpeed: Double = 1.0        // 匀速倍率 0.5x ~ 2x
     // 提词条背景不透明度 0...1，0 = 全透明，默认 0.35（半透明，看得见人又看得清字）
     @State private var backgroundOpacity: Double = 0.35
-    // 镜像预览开关：只翻转相机预览画面，提词文字永远正着读。
+    // 镜像预览开关：所见即所得——开 = 预览翻、录出来的视频也翻；
+    // 关 = 预览不翻、录出来也不翻。开关直接写给 CameraManager.mirrorMode，
+    // 翻转只在 CameraManager 里做一次，预览和录像共用翻过的图。
     // 前摄默认开（和原相机自拍预览一致），后摄默认关；切换前后摄时
-    // 按新摄像头重置为默认值。成片的镜像逻辑在 CameraManager 里，不动。
+    // 按新摄像头重置为默认值。
     @State private var mirrorMode = true
+    /// 全 App 统一的强调色：薄荷青绿。2026-12-10 真机反馈黄色太难看，
+    /// 高亮、进度条、录像按钮、滑块全部换成这个色，全 App 不再用黄色。
+    private let accentColor = Color(red: 0.16, green: 0.65, blue: 0.55)
     @State private var followMode = true                // 默认智能跟读
     @State private var showSettings = false
     @State private var showBeauty = false
@@ -40,9 +45,12 @@ struct RecorderView: View {
 
     var body: some View {
         ZStack {
-            // 1) 美颜后的相机预览（全屏）
-            // 镜像开关只传给预览：翻转的是人物画面，提词文字是独立图层，不受影响。
-            CameraPreviewView(camera: camera, previewMirrored: mirrorMode)
+            // 1) 美颜后的相机预览（全屏铺满，上下无黑边）
+            // 帧给满整个屏幕：GeometryReader 不用也行，frame max 撑满即可；
+            // 真正的全屏在 BeautyPreviewView.draw() 里按 aspectFill 裁剪，
+            // 画面铺满 texture。提词和按钮是盖在上面的图层，不进成片。
+            CameraPreviewView(camera: camera)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
 
             // 2) 提词浮层（只显示，不录制）
@@ -69,11 +77,10 @@ struct RecorderView: View {
                     ScrollView(.vertical, showsIndicators: false) {
                         VStack(alignment: .leading, spacing: 18) {
                             ForEach(Array(sentences.enumerated()), id: \.offset) { index, sentence in
-                                // 逐字高亮（2026-12-10 真机反馈：不要整句变颜色）：
+                                // 逐字高亮（2026-12-10 真机反馈：不要整句变颜色，黄色太难看）：
                                 // 字体颜色全是白字不变，只给读到的字加高亮背景——
-                                // 已读的字是淡黄高亮，正在读的那个字是亮一点的
-                                // 柔和黄高亮，没读到的字不高亮。颜色特意调柔和，
-                                // 不用刺眼的纯黄底黑字。
+                                // 已读的字是很淡的薄荷绿，正在读的那个字是深一点
+                                // 的薄荷青绿，没读到的字不高亮。全 App 不再用黄色。
                                 highlightedSentence(sentence, index: index)
                                     .font(.system(size: fontSize, weight: .semibold))
                                     .foregroundStyle(.white)
@@ -90,7 +97,8 @@ struct RecorderView: View {
                     .background(Color.black.opacity(backgroundOpacity))
                     // 注意：这里以前用横向翻转变换翻转提词文字，是 bug——
                     // 文字被翻成反字、人物却不动。提词文字永远不翻转，
-                    // 镜像只由上面的 CameraPreviewView 处理。
+                    // 镜像只由 CameraManager 在像素层面翻一次（预览和
+                    // 录像共用翻过的图），这里不要再翻。
                     .onChange(of: currentIndex) { _, newValue in
                         // 滚动放平滑：0.8 秒缓动，跟着说话走，不跳
                         withAnimation(.easeInOut(duration: 0.8)) {
@@ -113,70 +121,84 @@ struct RecorderView: View {
 
                 Spacer()
 
-                // 进度条
-                ProgressView(value: Double(max(currentIndex, 0) + 1),
-                             total: Double(max(sentences.count, 1)))
-                    .tint(.yellow)
-                    .padding(.horizontal, 16)
+                // 底部控制条：进度条 + 小按钮 + 录像主按钮。
+                // 2026-12-10 真机反馈按钮压在脸上：下面垫一层从下往上
+                // 渐淡的黑色，让控制条看起来是贴在画面底部的操作区，
+                // 人脸别往这个区域靠（提词滚动区在上面）。
+                VStack(spacing: 0) {
+                    // 进度条
+                    ProgressView(value: Double(max(currentIndex, 0) + 1),
+                                 total: Double(max(sentences.count, 1)))
+                        .tint(accentColor)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 10)
 
-                // 底部大按钮（单手操作）
-                HStack(spacing: 12) {
+                    // 底部大按钮（单手操作）
+                    HStack(spacing: 12) {
+                        Button {
+                            isPaused.toggle()
+                            if isPaused { stopUniformTimer() } else { startUniformTimerIfNeeded() }
+                        } label: {
+                            Label(isPaused ? "继续" : "暂停", systemImage: isPaused ? "play.fill" : "pause.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.white)
+                        .foregroundStyle(.black)
+
+                        Button {
+                            currentIndex = 0
+                            follow.currentSentenceIndex = 0
+                            follow.currentCharIndex = 0
+                        } label: {
+                            Label("回开头", systemImage: "arrow.counterclockwise")
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.white)
+
+                        Button {
+                            showBeauty.toggle()
+                        } label: {
+                            Label("美颜", systemImage: camera.beauty.enabled ? "face.smiling.fill" : "face.smiling")
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(camera.beauty.enabled ? accentColor : .white)
+
+                        Button {
+                            showSettings.toggle()
+                        } label: {
+                            Label("设置", systemImage: "slider.horizontal.3")
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.white)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+
+                    // 录制主按钮
                     Button {
-                        isPaused.toggle()
-                        if isPaused { stopUniformTimer() } else { startUniformTimerIfNeeded() }
+                        toggleRecording()
                     } label: {
-                        Label(isPaused ? "继续" : "暂停", systemImage: isPaused ? "play.fill" : "pause.fill")
+                        HStack {
+                            Image(systemName: isRecording ? "stop.fill" : "video.fill")
+                            Text(isRecording ? "停止录像" : "开始录像")
+                                .font(.headline)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(.white)
-                    .foregroundStyle(.black)
-
-                    Button {
-                        currentIndex = 0
-                        follow.currentSentenceIndex = 0
-                        follow.currentCharIndex = 0
-                    } label: {
-                        Label("回开头", systemImage: "arrow.counterclockwise")
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
-
-                    Button {
-                        showBeauty.toggle()
-                    } label: {
-                        Label("美颜", systemImage: camera.beauty.enabled ? "face.smiling.fill" : "face.smiling")
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(camera.beauty.enabled ? .yellow : .white)
-
-                    Button {
-                        showSettings.toggle()
-                    } label: {
-                        Label("设置", systemImage: "slider.horizontal.3")
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
+                    .tint(isRecording ? .red : accentColor)
+                    .foregroundStyle(isRecording ? .white : .white)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, 16)
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 8)
-
-                // 录制主按钮
-                Button {
-                    toggleRecording()
-                } label: {
-                    HStack {
-                        Image(systemName: isRecording ? "stop.fill" : "video.fill")
-                        Text(isRecording ? "停止录像" : "开始录像")
-                            .font(.headline)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 14)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(isRecording ? .red : .yellow)
-                .foregroundStyle(isRecording ? .white : .black)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 16)
+                .background(
+                    LinearGradient(
+                        gradient: Gradient(colors: [Color.black.opacity(0.0), Color.black.opacity(0.55)]),
+                        startPoint: .top, endPoint: .bottom
+                    )
+                )
             }
 
             // 美颜面板（从底部弹出）
@@ -228,6 +250,7 @@ struct RecorderView: View {
         .onAppear {
             // 前摄默认镜像开，后摄默认镜像关（和原相机一致）
             mirrorMode = (camera.currentPosition == .front)
+            camera.mirrorMode = mirrorMode
             camera.checkPermissionAndStart()
             if followMode { follow.startFollowing(sentences: sentences) }
             else { startUniformTimerIfNeeded() }
@@ -242,6 +265,13 @@ struct RecorderView: View {
         // 前摄开（自拍预览镜像），后摄关（真实方向）
         .onChange(of: camera.currentPosition) { _, newValue in
             mirrorMode = (newValue == .front)
+            camera.mirrorMode = mirrorMode
+        }
+        // 镜像开关一动，立刻同步给 CameraManager：预览和录像一起翻，
+        // 所见即所得。以前开关只改了本地变量、没告诉 CameraManager，
+        // 录像那边根本不知道——这也是镜像“怎么调都没用”的原因之一。
+        .onChange(of: mirrorMode) { _, newValue in
+            camera.mirrorMode = newValue
         }
         .onChange(of: camera.lastSavedVideoURL) { _, newValue in
             if newValue != nil {
@@ -277,19 +307,19 @@ struct RecorderView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("总强度：\(Int(camera.beauty.intensity * 100))%（默认 50%）")
                 Slider(value: $camera.beauty.intensity, in: 0...1, step: 0.01)
-                    .tint(.yellow)
+                    .tint(accentColor)
                     .disabled(!camera.beauty.enabled)
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text("磨皮：\(Int(camera.beauty.smoothing * 100))%")
                 Slider(value: $camera.beauty.smoothing, in: 0...1, step: 0.01)
-                    .tint(.yellow)
+                    .tint(accentColor)
                     .disabled(!camera.beauty.enabled)
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text("美白 / 提亮：\(Int(camera.beauty.brightening * 100))%")
                 Slider(value: $camera.beauty.brightening, in: 0...1, step: 0.01)
-                    .tint(.yellow)
+                    .tint(accentColor)
                     .disabled(!camera.beauty.enabled)
             }
             Text("只用 iOS 自带 CoreImage，不用收费 SDK。预览里看到的效果就是录出来的效果；关掉开关则完全不处理，画质和原相机一致。")
@@ -341,13 +371,13 @@ struct RecorderView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("虚化强度：\(Int(camera.backgroundBlur.intensity * 100))%")
                     Slider(value: $camera.backgroundBlur.intensity, in: 0...1, step: 0.05)
-                        .tint(.yellow)
+                        .tint(accentColor)
                 }
                 Text("用人像分割做的近似虚化，不是真单反光学虚化，边缘可能有点毛边；虚化可能有点卡，关掉就好。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            Toggle("镜像预览（只翻转画面，文字不变；录像存下来永远是正的，和原相机一样）", isOn: $mirrorMode)
+            Toggle("镜像（预览和录像一起翻，看到什么样、存下来就什么样；文字永远正着读）", isOn: $mirrorMode)
             if !follow.statusMessage.isEmpty {
                 Text(follow.statusMessage)
                     .font(.footnote)
@@ -364,8 +394,8 @@ struct RecorderView: View {
 
     // MARK: - 逐字高亮：白字不变，只给读到的字加高亮背景
     //
-    // 已读的字：淡黄高亮（yellow 35%）；正在读的那个字：亮一点的柔和黄高亮；
-    // 没读到的字：不高亮。字体颜色全是白字，不变色。
+    // 已读的字：很淡的薄荷青绿（28%）；正在读的那个字：深一点的
+    // 薄荷青绿（85%）；没读到的字：不高亮。字体颜色全是白字，不变色。
     // 位置来自 SpeechFollowManager.currentCharIndex（归一化字数，去标点），
     // 这里再按原句里的标点位置换算回原字，标点本身不计入字数、跟着前后字走。
     // 位置估不准时宁可少高亮几个字，也不要乱跳：readCount 超出句长就按整句算。
@@ -384,9 +414,9 @@ struct RecorderView: View {
         // 拼不起来，而且 HStack 拼三段长句换行会断）。一段一个背景色，
         // 整句一个 Text，换行正常。
         var readAttr = AttributedString(parts.read)
-        readAttr.backgroundColor = Color.yellow.opacity(0.35)
+        readAttr.backgroundColor = accentColor.opacity(0.28)
         var currentAttr = AttributedString(parts.current)
-        currentAttr.backgroundColor = Color(red: 1.0, green: 0.85, blue: 0.35).opacity(0.85)
+        currentAttr.backgroundColor = accentColor.opacity(0.85)
         let unreadAttr = AttributedString(parts.unread)
         var attr = readAttr + currentAttr + unreadAttr
         attr.foregroundColor = .white
