@@ -454,28 +454,29 @@ final class CameraManager: NSObject, ObservableObject {
 
     /// 把 AVCaptureAudioDataOutput 的音频帧转成 AVAudioPCMBuffer，
     /// 供 SFSpeechRecognizer 用。采集到的一般是 16 位 PCM 单声道。
+    /// 注意：不用 CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer，
+    /// 那个函数在 Swift 里要求一串参数标签，写错就编不过（#25 就是
+    /// 这么挂的）；直接从 CMBlockBuffer 取连续数据指针，标签明确，
+    /// 取不到就返回 nil，跟读回落到匀速，不影响录像。
     private func pcmBuffer(from sampleBuffer: CMSampleBuffer) -> AVAudioPCMBuffer? {
         guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc),
               let audioFormat = AVAudioFormat(streamDescription: asbd) else { return nil }
         let frameCount = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
         guard frameCount > 0,
-              let pcmBuffer = AVAudioPCMBuffer(pcmFormat: audioFormat, frameCapacity: frameCount) else { return nil }
+              let pcmBuffer = AVAudioPCMBuffer(pcmFormat: audioFormat, frameCapacity: frameCount),
+              let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return nil }
         pcmBuffer.frameLength = frameCount
-        var blockBuffer: CMBlockBuffer?
-        var audioBufferList = AudioBufferList(
-            mNumberBuffers: 1,
-            mBuffers: AudioBuffer(mNumberChannels: 0, mDataByteSize: 0, mData: nil))
-        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sampleBuffer, nil, &audioBufferList,
-            MemoryLayout<AudioBufferList>.size, nil, nil, 0, &blockBuffer)
-        guard status == noErr,
-              let src = audioBufferList.mBuffers.mData else { return nil }
-        let byteCount = Int(audioBufferList.mBuffers.mDataByteSize)
+        var totalLength = 0
+        var dataPointer: UnsafeMutablePointer<Int8>?
+        let status = CMBlockBufferGetDataPointer(
+            dataBuffer, atOffset: 0, lengthAtOffsetOut: nil,
+            totalLengthOut: &totalLength, dataPointerOut: &dataPointer)
+        guard status == noErr, let src = dataPointer else { return nil }
         if let dst = pcmBuffer.int16ChannelData {
-            memcpy(dst[0], src, min(byteCount, Int(frameCount) * MemoryLayout<Int16>.size * Int(audioFormat.channelCount)))
+            memcpy(dst[0], src, min(totalLength, Int(frameCount) * MemoryLayout<Int16>.size * Int(audioFormat.channelCount)))
         } else if let dst = pcmBuffer.floatChannelData {
-            memcpy(dst[0], src, min(byteCount, Int(frameCount) * MemoryLayout<Float>.size * Int(audioFormat.channelCount)))
+            memcpy(dst[0], src, min(totalLength, Int(frameCount) * MemoryLayout<Float>.size * Int(audioFormat.channelCount)))
         } else {
             return nil
         }
