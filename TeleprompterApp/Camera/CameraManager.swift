@@ -63,6 +63,12 @@ final class CameraManager: NSObject, ObservableObject {
     private var recordingURL: URL?
     private var sessionStartTime: CMTime?
     private var isWriting = false
+    /// 正在停止录像：stopRecording 一开始就置位，视频/音频回调看到它就
+    /// 立刻丢弃帧，不再往 writer 里 append；随后 stopRecording 会等
+    /// 已在途的帧排空，才调 finishWriting。
+    /// （修 2026-12-10 保存闪退：原来 stop 时正在 render/append 的帧
+    /// 会撞上 finishWriting，AVFoundation 直接抛异常闪退。）
+    private var isStopping = false
 
     override init() {
         super.init()
@@ -236,6 +242,7 @@ final class CameraManager: NSObject, ObservableObject {
                 self.pixelBufferAdaptor = adaptor
                 self.sessionStartTime = nil
                 self.isWriting = false
+                self.isStopping = false
                 DispatchQueue.main.async { self.isRecording = true }
             } catch {
                 DispatchQueue.main.async { self.errorMessage = "开始录像失败：\(error.localizedDescription)" }
@@ -246,41 +253,98 @@ final class CameraManager: NSObject, ObservableObject {
     func stopRecording() {
         sessionQueue.async { [weak self] in
             guard let self, self.isRecording else { return }
+            // 1) 先立“正在停止”旗：新到的视频/音频回调看到它就立刻丢弃，
+            //    不再往 writer 里 append。（isRecording 是 @Published，
+            //    只能在主线程改，这里不用它当停写信号。）
+            self.isStopping = true
+            // 2) 排空已在途的帧：视频/音频回调都在各自的串行队列上，
+            //    空任务同步等到它们跑完才返回，之后不可能再有 append。
+            //    回调里只有 main.async，不会回头等 sessionQueue，不会死锁。
+            self.videoOutputQueue.sync {}
+            self.audioOutputQueue.sync {}
+
+            // 3) 拿到本地引用再清共享状态
             let writer = self.assetWriter
+            let videoInput = self.videoWriterInput
+            let audioInput = self.audioWriterInput
             let url = self.recordingURL
-            self.isRecording = false
+            let hadFrames = self.sessionStartTime != nil
             self.assetWriter = nil
             self.videoWriterInput = nil
             self.audioWriterInput = nil
             self.pixelBufferAdaptor = nil
             self.isWriting = false
+            self.sessionStartTime = nil
             DispatchQueue.main.async { self.isRecording = false }
-            writer?.finishWriting { [weak self] in
-                guard let self, let url else { return }
+
+            guard let writer, let url else {
+                self.isStopping = false
+                return
+            }
+            // 4) 一帧都没写进来（刚点开始就点停止、或会话中途被切断）：
+            //    writer 根本没 startWriting，直接取消，别拿空文件去存相册
+            //    （无效视频传给 Photos 会抛异常闪退）。
+            guard hadFrames, writer.status == .writing else {
+                writer.cancelWriting()
+                self.isStopping = false
+                DispatchQueue.main.async {
+                    self.errorMessage = "录像太短，没有录到画面，请重新录一段再保存。"
+                }
+                return
+            }
+            // 5) 先把输入标记完成，再收尾——苹果要求 finishWriting 前必须这么做，
+            //    否则写出的文件可能缺 track、不完整。
+            videoInput?.markAsFinished()
+            audioInput?.markAsFinished()
+            writer.finishWriting { [weak self] in
+                guard let self else { return }
+                self.isStopping = false
+                // 6) 写盘失败也别碰相册：只报错误，不拿坏文件去保存
+                guard writer.status == .completed else {
+                    DispatchQueue.main.async {
+                        self.errorMessage = "保存失败：\(writer.error?.localizedDescription ?? "录像文件写坏了")，请重新录一段。"
+                    }
+                    return
+                }
                 self.saveVideoToPhotos(url: url)
             }
         }
     }
 
     private func saveVideoToPhotos(url: URL) {
+        // 先验文件：写盘成功也可能只有音频轨/文件异常，无效视频传给
+        // Photos 会在 performChanges 里抛异常闪退，绝不能直接调保存。
+        // （修 2026-12-10 保存闪退的第二道防线）
+        guard FileManager.default.fileExists(atPath: url.path),
+              let size = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber,
+              size.intValue > 0 else {
+            DispatchQueue.main.async {
+                self.errorMessage = "保存失败：录像文件是空的，请重新录一段。"
+            }
+            return
+        }
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
                     self.errorMessage = "视频已保存在 App 沙盒，但没有相册权限，无法存到相册。"
-                    self.lastSavedVideoURL = url
                 }
                 return
             }
+            // creationRequestForAssetFromVideo 在文件无效时返回 nil：
+            // 记下来，失败时不把 lastSavedVideoURL 置位，避免界面
+            // 误弹“视频已保存到相册”。
+            var requestCreated = false
             PHPhotoLibrary.shared().performChanges({
-                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+                if PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url) != nil {
+                    requestCreated = true
+                }
             }) { success, error in
                 DispatchQueue.main.async {
-                    if success {
+                    if success, requestCreated {
                         self.lastSavedVideoURL = url
                         self.errorMessage = nil
                     } else {
-                        self.errorMessage = "保存到相册失败：\(error?.localizedDescription ?? "未知错误")"
-                        self.lastSavedVideoURL = url
+                        self.errorMessage = "保存到相册失败：\(error?.localizedDescription ?? "视频文件无效")"
                     }
                 }
             }
@@ -304,7 +368,9 @@ final class CameraManager: NSObject, ObservableObject {
         }
 
         // 3) 录像：美颜后渲染成新的像素缓冲再写盘；没开美颜就直接写原帧，省 CPU
-        guard isRecording, let writer = assetWriter,
+        //    isStopping 置位后（正在停止）立刻丢弃，不再 append——
+        //    否则这帧可能撞上 finishWriting 而闪退。
+        guard !isStopping, isRecording, let writer = assetWriter,
               let videoInput = videoWriterInput,
               let adaptor = pixelBufferAdaptor else { return }
 
@@ -332,7 +398,7 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     private func processAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
-        guard isRecording, isWriting, let writer = assetWriter,
+        guard !isStopping, isRecording, isWriting, let writer = assetWriter,
               let audioInput = audioWriterInput,
               writer.status == .writing, audioInput.isReadyForMoreMediaData else { return }
         audioInput.append(sampleBuffer)
