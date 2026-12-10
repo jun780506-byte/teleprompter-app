@@ -74,17 +74,18 @@ extension BeautyPreviewView: MTKViewDelegate {
         lock.unlock()
 
         // 全屏铺满（aspectFill）：按视图比例从画面中间裁一块，
-        // 刚好填满整个屏幕，上下不留黑条。
-        // 2026-12-10 真机教训：以前这里算了 drawRect 却没用，render 时
-        // 直接把整个屏幕尺寸当成“画面区域”传进去，超出了相机画面的
-        // 实际范围，超出的部分就是黑的——上半屏 1/3 黑条就是这么来的。
-        // 正确做法：bounds 必须是画面 extent 里的一块裁剪区，
-        // CoreImage 会把这块区域铺满整个 texture。
-        // 2026-12-10 全屏返工：CameraManager 在源头已经把帧归一化成
-        // 竖屏 1080x1920（或 4K 2160x3840），这里拿到的 image 一定是
-        // 竖屏图；aspectFill 只裁掉一点点左右或上下，铺满整个屏幕，
-        // 预览和录像用的是同一张图，不会预览满了、录出来又带黑边。
+        // 再显式缩放到 drawable 的像素尺寸，extent 严格等于
+        // (0, 0, drawableW, drawableH)，然后按 bounds=extent 渲染。
+        // 2026-12-10 Run #50 真机教训：以前这里只算了 cropRect 就
+        // 直接 render(bounds: cropRect)，以为 CoreImage 会把这块
+        // 区域拉伸铺满整个 texture——不会。render(bounds:) 是按像素
+        // 1:1 画的，不自动缩放：1080x1920 的图（裁后约 887x1920）
+        // 画进 1170x2532 的 texture，只占左上约 3/4，右边一条竖黑
+        // 条、上下也有黑边，脸还被裁——截图就是这个样子。
+        // 所以必须先把图缩放到 drawable 尺寸再 render，缩放这一步
+        // 不能省，也不能指望 bounds 去做。
         let drawableSize = view.drawableSize
+        guard drawableSize.width > 0, drawableSize.height > 0 else { return }
         let imageRect = image.extent
         guard imageRect.width > 0, imageRect.height > 0,
               imageRect.width.isFinite, imageRect.height.isFinite else { return }
@@ -98,12 +99,22 @@ extension BeautyPreviewView: MTKViewDelegate {
             width: cropWidth,
             height: cropHeight
         )
+        let cropped = image.cropped(to: cropRect)
+        // 显式矩阵，不用 concatenating/translatedBy 链式拼：
+        // (minX, minY) -> (0, 0)，(maxX, maxY) -> (drawableW, drawableH)，
+        // 一步到位，没有“先缩放后平移还是先平移后缩放”的歧义。
+        let sx = drawableSize.width / cropRect.width
+        let sy = drawableSize.height / cropRect.height
+        let transform = CGAffineTransform(a: sx, b: 0, c: 0, d: sy,
+                                           tx: -cropRect.minX * sx,
+                                           ty: -cropRect.minY * sy)
+        let scaled = cropped.transformed(by: transform)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         context.render(
-            image,
+            scaled,
             to: drawable.texture,
             commandBuffer: nil,
-            bounds: cropRect,
+            bounds: CGRect(origin: .zero, size: drawableSize),
             colorSpace: colorSpace
         )
         drawable.present()
