@@ -72,6 +72,42 @@ struct RecorderView: View {
                 .padding(.vertical, 8)
                 .background(Color.black.opacity(0.25))
 
+                // 跟读诊断区（2026-12-10 真机返工：跟读悄悄停了用户看不出来，
+                // 这次必须在界面上实时显示，截图回来就能看到底是哪一步停了。
+                // 默认开，字小、不挡提词。）
+                if followMode {
+                    HStack(spacing: 6) {
+                        Text("跟读：\(follow.followState)")
+                            .foregroundStyle(follow.isListening ? accentColor : .red)
+                        Text("第\(min(currentIndex + 1, max(sentences.count, 1)))句·\(follow.currentCharIndex)字")
+                        Text("语速\(Int(follow.estimatedCharsPerSecond * 60))字/分")
+                        Text("重启\(follow.restartCount)次")
+                        if !follow.lastStopReason.isEmpty {
+                            Text("停：\(follow.lastStopReason)")
+                                .foregroundStyle(.red)
+                        }
+                        Spacer()
+                        Button("重试跟读") {
+                            stopUniformTimer()
+                            follow.retryFollowing()
+                            currentIndex = follow.currentSentenceIndex
+                        }
+                        .foregroundStyle(accentColor)
+                    }
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.black.opacity(0.5))
+                    Text("识别：\(String(follow.recognizedText.suffix(20)))")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.5))
+                }
+
                 // 提词滚动区
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
@@ -147,8 +183,7 @@ struct RecorderView: View {
 
                         Button {
                             currentIndex = 0
-                            follow.currentSentenceIndex = 0
-                            follow.currentCharIndex = 0
+                            follow.resetToStart()
                         } label: {
                             Label("回开头", systemImage: "arrow.counterclockwise")
                         }
@@ -401,13 +436,19 @@ struct RecorderView: View {
     // 位置估不准时宁可少高亮几个字，也不要乱跳：readCount 超出句长就按整句算。
 
     private func highlightedSentence(_ sentence: String, index: Int) -> Text {
+        // 未读的句：一个字都不亮，直接返回整句白字。
+        // 之前 readCount=0 也会进 splitSentence，它把第一个实字当成
+        // “正在读的那个字”返回，所以每句没读到的句首字都亮着
+        // （“坚持不是靠意志力硬撑”的“坚”、“第三，别盯着结果…”的“满”
+        // 都是这么亮的）。只有当前句才有“正在读的那个字”。
+        if index > currentIndex {
+            return Text(sentence)
+        }
         let readCount: Int
         if index < currentIndex {
             readCount = Int.max  // 已经读过的句：整句都是已读高亮
-        } else if index == currentIndex {
-            readCount = follow.currentCharIndex
         } else {
-            readCount = 0  // 还没读到的句：不高亮
+            readCount = follow.currentCharIndex
         }
         let parts = splitSentence(sentence, readNormalizedCount: readCount)
         // 用 AttributedString 拼三段（不能用 Text + Text：带背景的 Text
@@ -457,11 +498,15 @@ struct RecorderView: View {
             isRecording = false
             // 停录后提词也停住，别让匀速定时器继续往后滚
             stopUniformTimer()
-            // 停录后恢复录像前的跟读（重新用麦克风），继续按说话速度跟
+            // 停录后恢复录像前的跟读（重新用麦克风），从当前句续上，
+            // 不要从头来。走 retryFollowing：它会恢复句序号、句内字数
+            // 和平滑位置三处，直接 startFollowing 只恢复句序号，
+            // 平滑 tick 会把位置又拉回 0。
             if followMode {
                 follow.stopFollowing()
-                follow.startFollowing(sentences: sentences)
-                follow.currentSentenceIndex = currentIndex
+                follow.currentSentenceIndex = min(currentIndex, max(sentences.count - 1, 0))
+                follow.currentCharIndex = 0
+                follow.retryFollowing()
             }
             return
         }
@@ -472,8 +517,7 @@ struct RecorderView: View {
         // 所以老比他快一拍。）
         stopUniformTimer()
         currentIndex = 0
-        follow.currentSentenceIndex = 0
-        follow.currentCharIndex = 0
+        follow.resetToStart()
         // 3-2-1 倒计时（用 Task + MainActor，避免 Timer 闭包改不到 @State 的问题）
         Task { @MainActor in
             countdown = 3
