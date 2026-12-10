@@ -107,6 +107,19 @@ struct RecorderView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 3)
                         .background(Color.black.opacity(0.5))
+                    // 诊断日志最新一行：每次识别回调的时间、generation、
+                    // 音频来源、PTS、累计音频秒数、partial/final、识别文本
+                    // 长度、匹配起点、置信度、confirmed/predicted/display、
+                    // 估算语速。截图回来就能看到底是哪一步停了。
+                    if !follow.diagnosticLine.isEmpty {
+                        Text(follow.diagnosticLine)
+                            .font(.system(size: 9))
+                            .foregroundStyle(.white.opacity(0.65))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.5))
+                    }
                 }
 
                 // 提词滚动区
@@ -495,6 +508,7 @@ struct RecorderView: View {
         if isRecording {
             camera.stopRecording()
             // 断开录像音频流喂给跟读的通道
+            camera.onAudioSampleBuffer = nil
             camera.onAudioBuffer = nil
             isRecording = false
             // 停录后提词也停住，别让匀速定时器继续往后滚
@@ -529,7 +543,13 @@ struct RecorderView: View {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             countdown = nil
             if followMode, follow.isListening {
-                // 跟读已经在听：切到录像音频流，继续按实际语速跟
+                // 跟读已经在听：切到录像音频流，继续按实际语速跟。
+                // CMSampleBuffer 直接喂识别（appendAudioSampleBuffer），
+                // 不自己转 PCM——转 PCM 会丢 PTS、还容易搞错采样率/声道。
+                // 非单声道时 CameraManager 会自动走 PCM 回落。
+                camera.onAudioSampleBuffer = { [weak follow] sample in
+                    follow?.feedAudioSampleBuffer(sample)
+                }
                 camera.onAudioBuffer = { [weak follow] buffer in
                     follow?.feedAudioBuffer(buffer)
                 }
