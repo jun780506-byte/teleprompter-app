@@ -252,6 +252,11 @@ final class SpeechFollowManager: NSObject, ObservableObject {
     private var lastAudioPTS: Double = 0
     private var rateEstimator = SpeechRateEstimator()
     private var followStartTime = Date()
+    /// 最近一次对齐的结果（诊断日志用）：匹配在全局稿件里的
+    /// 起点、长度、置信度。对不上时起点 -1、置信度 0。
+    private var lastMatchStart: Int = -1
+    private var lastMatchLength: Int = 0
+    private var lastMatchConfidence: Double = 0
 
     /// 录像时调用：阻止还没完成的授权回调在录像中途启动 AVAudioEngine。
     func setEngineSuspended(_ value: Bool) {
@@ -358,6 +363,8 @@ final class SpeechFollowManager: NSObject, ObservableObject {
                     self.statusMessage = "语音识别权限未打开，跟读不可用，已自动切到匀速模式。"
                     self.followState = "已停：语音识别未授权"
                     self.followingActive = false
+                    self.displayTimer?.invalidate()
+                    self.displayTimer = nil
                     return
                 }
                 self.beginRecognition()
@@ -422,6 +429,8 @@ final class SpeechFollowManager: NSObject, ObservableObject {
             lastStopReason = "语音识别不可用"
             followState = "已停：识别不可用"
             followingActive = false
+            displayTimer?.invalidate()
+            displayTimer = nil
             isListening = false
             return
         }
@@ -549,9 +558,15 @@ final class SpeechFollowManager: NSObject, ObservableObject {
                                               confirmed: confirmedPosition) else {
             // 对不上：确认位置不动，预测器也不许前进——识别文本和
             // 当前稿件位置不一致时，禁止预测器继续前进。
+            lastMatchStart = -1
+            lastMatchLength = 0
+            lastMatchConfidence = 0
             lastStopReason = "识别没对上稿子，位置不动"
             return
         }
+        lastMatchStart = match.position - match.length
+        lastMatchLength = match.length
+        lastMatchConfidence = match.confidence
         // 位置只往前。
         guard match.position > confirmedPosition else { return }
         // 单次跳跃 <= 30 字才接受，否则拒绝（比如重启后文本从头
@@ -581,10 +596,10 @@ final class SpeechFollowManager: NSObject, ObservableObject {
                                generation: Int,
                                sourceName: String) {
         let elapsed = Date().timeIntervalSince(followStartTime)
-        let line = String(format: "%.1fs gen%d %@ PTS%.1f 音频%.1fs %@ 文%d字 %@ 确认%d 预测%.0f 显示%.0f 语速%.1f字/秒",
+        let line = String(format: "%.1fs gen%d %@ PTS%.1f 音频%.1fs %@ 文%d字 匹配@%d+%d 置信%.2f 确认%d 预测%.0f 显示%.0f 语速%.1f字/秒",
                           elapsed, generation, sourceName, lastAudioPTS, audioTime,
                           isFinal ? "final" : (isNewText ? "新" : "重复"),
-                          textLength, isNewText ? "" : "（无新文本）",
+                          textLength, lastMatchStart, lastMatchLength, lastMatchConfidence,
                           confirmedPosition, predictedPosition, displayPosition,
                           estimatedCharsPerSecond)
         diagnosticLine = line
