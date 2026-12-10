@@ -416,10 +416,14 @@ final class CameraManager: NSObject, ObservableObject {
         let targetWidth = CGFloat(portraitTargetSize.width)
         let targetHeight = CGFloat(portraitTargetSize.height)
         let targetAspect = targetWidth / targetHeight
-        // 已经是竖屏目标尺寸（或比例一致）：直接返回，不重复裁剪。
+        // 已经是竖屏目标尺寸（或比例一致）且原点在 (0,0)：直接返回，
+        // 不重复裁剪。原点也要查：之前这里不查原点，移位过的图
+        // （见下面的矩阵说明）会被当成已归一化直接返回，移位就
+        // 一直带到预览和写盘里。
         if abs(extent.width / extent.height - targetAspect) < 0.01,
            abs(extent.width - targetWidth) < 1.0,
-           abs(extent.height - targetHeight) < 1.0 {
+           abs(extent.height - targetHeight) < 1.0,
+           abs(extent.minX) < 1.0, abs(extent.minY) < 1.0 {
             return image
         }
         let imageAspect = extent.width / extent.height
@@ -440,10 +444,19 @@ final class CameraManager: NSObject, ObservableObject {
                               height: cropHeight)
         }
         let cropped = image.cropped(to: cropRect)
-        // 先把裁剪区原点移到 (0,0)，再缩放到目标尺寸。
-        let transform = CGAffineTransform(translationX: -cropRect.minX, y: -cropRect.minY)
-            .concatenating(CGAffineTransform(scaleX: targetWidth / cropRect.width,
-                                             y: targetHeight / cropRect.height))
+        // 显式矩阵，不用 T(-minX).concatenating(S) 链式拼：
+        // CGAffineTransform 的链式是后拼的先作用于点，旧写法是
+        // “先按原尺寸缩放、再按未缩放的 minX 平移”，结果图整体
+        // 向右平移了 minX*(scale-1)——1920x1080 横向源约 +510px，
+        // 镜像后再翻成 -510px；extent 原点不在 (0,0)，预览裁剪
+        // 和写盘 bounds 都跟着错位，画面偏一边、另一边留黑。
+        // 显式矩阵一步到位：(minX, minY) -> (0, 0)，
+        // (maxX, maxY) -> (目标宽, 目标高)。
+        let sx = targetWidth / cropRect.width
+        let sy = targetHeight / cropRect.height
+        let transform = CGAffineTransform(a: sx, b: 0, c: 0, d: sy,
+                                           tx: -cropRect.minX * sx,
+                                           ty: -cropRect.minY * sy)
         return cropped.transformed(by: transform)
     }
 
@@ -485,9 +498,24 @@ final class CameraManager: NSObject, ObservableObject {
         // filtered、美颜关时直接写原帧，镜像就丢了。现在翻过的图
         // 只要开了镜像就走渲染写盘（见下面的 needsRender）。
         if mirrorMode {
-            let width = filtered.extent.width
-            filtered = filtered.transformed(by: CGAffineTransform(scaleX: -1, y: 1)
-                .translatedBy(x: -width, y: 0))
+            // 显式矩阵：x -> (minX + maxX) - x，extent 原地左右翻，
+            // 原点不动。旧写法 S(-1).translatedBy(-width) 同样有
+            // 链式顺序问题，移位过的图翻完原点更偏。
+            let minX = filtered.extent.minX
+            let maxX = filtered.extent.maxX
+            filtered = filtered.transformed(by: CGAffineTransform(a: -1, b: 0, c: 0, d: 1,
+                                                                   tx: minX + maxX, ty: 0))
+        }
+
+        // 兜底：美颜/虚化滤镜可能让 extent 原点漂移（CIMix 等输出
+        // extent 不保证回原点）；预览和写盘都要求 extent 严格等于
+        // (0, 0, 目标宽, 目标高），漂了就重新归一化一次，保证
+        // 预览满、录出来也满，两边永远是同一张图。
+        let targetRect = CGRect(x: 0, y: 0,
+                                width: CGFloat(portraitTargetSize.width),
+                                height: CGFloat(portraitTargetSize.height))
+        if filtered.extent != targetRect {
+            filtered = portraitFrame(from: filtered)
         }
 
         // 2) 预览：把美颜后的图交给 Metal 预览视图（每帧都刷新，用户看到的就是带美颜的）
@@ -522,10 +550,11 @@ final class CameraManager: NSObject, ObservableObject {
             guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outputBuffer) == kCVReturnSuccess,
                   let outputBuffer else { return }
             // 注意：filtered 在源头已经归一化成竖屏目标尺寸
-            // （1080x1920 或 4K 2160x3840），和写盘缓冲尺寸完全一致。
-            // 这里用 bounds 显式指定：把 filtered.extent 完整映射到
-            // 整个缓冲，不留黑边、不裁切。旧代码用不带 bounds 的
-            // render，横向图往竖屏缓冲里贴，录出来就是不完整的。
+            // （1080x1920 或 4K 2160x3840），原点 (0,0)，和写盘缓冲
+            // 尺寸完全一致；render(bounds:) 是 1:1 画的，所以
+            // bounds=extent 正好铺满整个缓冲，不留黑边、不裁切。
+            // （bounds 本身不会拉伸：尺寸对不上时黑边就是这么来的，
+            // 见 BeautyPreviewView.draw 的 Run #50 教训。）
             context.render(filtered, to: outputBuffer,
                            bounds: filtered.extent,
                            colorSpace: CGColorSpaceCreateDeviceRGB())
