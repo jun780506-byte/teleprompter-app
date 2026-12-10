@@ -80,8 +80,14 @@ extension BeautyPreviewView: MTKViewDelegate {
         // 实际范围，超出的部分就是黑的——上半屏 1/3 黑条就是这么来的。
         // 正确做法：bounds 必须是画面 extent 里的一块裁剪区，
         // CoreImage 会把这块区域铺满整个 texture。
+        // 2026-12-10 全屏返工：CameraManager 在源头已经把帧归一化成
+        // 竖屏 1080x1920（或 4K 2160x3840），这里拿到的 image 一定是
+        // 竖屏图；aspectFill 只裁掉一点点左右或上下，铺满整个屏幕，
+        // 预览和录像用的是同一张图，不会预览满了、录出来又带黑边。
         let drawableSize = view.drawableSize
         let imageRect = image.extent
+        guard imageRect.width > 0, imageRect.height > 0,
+              imageRect.width.isFinite, imageRect.height.isFinite else { return }
         let scale = max(drawableSize.width / imageRect.width,
                         drawableSize.height / imageRect.height)
         let cropWidth = drawableSize.width / scale
