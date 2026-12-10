@@ -81,6 +81,7 @@ struct RecorderView: View {
                             .foregroundStyle(follow.isListening ? accentColor : .red)
                         Text("第\(min(currentIndex + 1, max(sentences.count, 1)))句·\(follow.currentCharIndex)字")
                         Text("语速\(Int(follow.estimatedCharsPerSecond * 60))字/分")
+                        Text("新识别\(Int(follow.secondsSinceNewText))秒前")
                         Text("重启\(follow.restartCount)次")
                         if !follow.lastStopReason.isEmpty {
                             Text("停：\(follow.lastStopReason)")
