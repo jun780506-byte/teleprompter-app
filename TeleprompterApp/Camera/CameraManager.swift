@@ -203,8 +203,17 @@ final class CameraManager: NSObject, ObservableObject {
         if session.canAddOutput(videoDataOutput) { session.addOutput(videoDataOutput) }
         if let connection = videoDataOutput.connection(with: .video) {
             connection.videoOrientation = .portrait
-            // 前摄预览镜像，成片不镜像（和系统相机一致）
-            connection.isVideoMirrored = (currentPosition == .front)
+            // 镜像 bug 修 2026-12-10：成片永远是反的，根因是两处翻转叠加——
+            // 以前这里 connection.isVideoMirrored = 前摄 true，交给
+            // processVideoSampleBuffer 的帧已经翻过一次，写盘时
+            // videoInput.transform 又翻一次，开关还只管预览、管不到录像，
+            // 所以开/关镜像录出来都是反的。
+            // 正确做法（和苹果原相机一致，预览和录像分开）：
+            //   采集连接永远不镜像，帧就是传感器真实方向；
+            //   预览镜像只在 BeautyPreviewView 里按 mirrorMode 翻一次；
+            //   录像写盘也不翻（transform = .identity），存下来的视频
+            //   永远是正的。开关只管预览，不管成片。
+            connection.isVideoMirrored = false
         }
 
         // 音频帧输出
@@ -222,7 +231,6 @@ final class CameraManager: NSObject, ObservableObject {
             self.recordingURL = url
             do {
                 let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
-                let isFront = self.currentPosition == .front
                 // 竖屏：宽高互换（1080p 竖屏就是 1080x1920）
                 let width = self.videoQuality.height
                 let height = self.videoQuality.width
@@ -236,10 +244,12 @@ final class CameraManager: NSObject, ObservableObject {
                 ]
                 let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
                 videoInput.expectsMediaDataInRealTime = true
-                // 前摄成片不镜像，和系统相机一致
-                videoInput.transform = isFront
-                    ? CGAffineTransform(scaleX: -1, y: 1).translatedBy(x: CGFloat(-width), y: 0)
-                    : .identity
+                // 录像不镜像：帧已经是传感器真实方向（采集连接不翻转），
+                // 写盘再翻就反了。以前这里前摄加了 -1 翻转，和采集连接的
+                // 翻转叠加，录出来永远是反的。现在一律 .identity，
+                // 前摄/后摄存下来都是正的，和原相机自拍存下来不反一样。
+                // 想看镜像效果只开预览开关，成片不受影响。
+                videoInput.transform = .identity
                 let adaptor = AVAssetWriterInputPixelBufferAdaptor(
                     assetWriterInput: videoInput,
                     sourcePixelBufferAttributes: [
@@ -429,7 +439,7 @@ final class CameraManager: NSObject, ObservableObject {
             guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outputBuffer) == kCVReturnSuccess,
                   let outputBuffer else { return }
             // 注意：竖屏下 CIImage 的 extent 是横向的，渲染时按目标宽高裁剪；
-            // 这里用 context.render 到整块缓冲，方向由 videoInput.transform 修正。
+            // 录像不镜像，方向不再靠 transform 修正（transform 已是 .identity）。
             context.render(filtered, to: outputBuffer)
             adaptor.append(outputBuffer, withPresentationTime: presentationTime)
         } else {
