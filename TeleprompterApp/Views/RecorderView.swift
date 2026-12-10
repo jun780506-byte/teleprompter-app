@@ -18,7 +18,8 @@ struct RecorderView: View {
     // 提词设置
     @State private var fontSize: Double = 36
     @State private var scrollSpeed: Double = 1.0        // 匀速倍率 0.5x ~ 2x
-    @State private var backgroundOpacity: Double = 0.75 // 提词条背景不透明度
+    // 提词条背景不透明度 0...1，0 = 全透明，默认 0.35（半透明，看得见人又看得清字）
+    @State private var backgroundOpacity: Double = 0.35
     // 镜像预览开关：只翻转相机预览画面，提词文字永远正着读。
     // 前摄默认开（和原相机自拍预览一致），后摄默认关；切换前后摄时
     // 按新摄像头重置为默认值。成片的镜像逻辑在 CameraManager 里，不动。
@@ -61,24 +62,27 @@ struct RecorderView: View {
                 .foregroundStyle(.white)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(Color.black.opacity(0.45))
+                .background(Color.black.opacity(0.25))
 
                 // 提词滚动区
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
                         VStack(alignment: .leading, spacing: 18) {
                             ForEach(Array(sentences.enumerated()), id: \.offset) { index, sentence in
+                                // 读到哪句、那句就变一个颜色，更显眼：
+                                // 已读过 = 灰绿色，正在读 = 亮黄色加粗，没读 = 灰白。
+                                // 背景全透明时也看得清：文字自带黑色阴影描边。
                                 Text(sentence)
-                                    .font(.system(size: fontSize, weight: .semibold))
-                                    .foregroundStyle(index == currentIndex ? .white : .white.opacity(0.55))
+                                    .font(.system(size: fontSize, weight: index == currentIndex ? .bold : .semibold))
+                                    .foregroundStyle(sentenceColor(index: index))
+                                    .shadow(color: .black.opacity(0.85), radius: 2, x: 0, y: 1)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
                                     .background(
                                         index == currentIndex
-                                            ? Color.yellow.opacity(0.85)
+                                            ? Color.black.opacity(0.35)
                                             : Color.clear
                                     )
-                                    .foregroundStyle(index == currentIndex ? .black : .white)
                                     .cornerRadius(8)
                                     .id(index)
                             }
@@ -91,13 +95,21 @@ struct RecorderView: View {
                     // 文字被翻成反字、人物却不动。提词文字永远不翻转，
                     // 镜像只由上面的 CameraPreviewView 处理。
                     .onChange(of: currentIndex) { _, newValue in
-                        withAnimation(.easeInOut(duration: 0.4)) {
+                        // 滚动放平滑：0.8 秒缓动，跟着说话走，不跳
+                        withAnimation(.easeInOut(duration: 0.8)) {
                             proxy.scrollTo(newValue, anchor: .center)
                         }
                     }
                     .onChange(of: follow.currentSentenceIndex) { _, newValue in
                         if followMode, !isPaused {
                             currentIndex = min(newValue, max(sentences.count - 1, 0))
+                        }
+                    }
+                    .onChange(of: follow.isListening) { _, newValue in
+                        // 录像中跟读万一挂了（识别出错/断网），别让提词卡住：
+                        // 立刻回落到按实测语速的匀速滚动，顶到录完为止
+                        if followMode, isRecording, !newValue, !isPaused {
+                            startUniformTimerIfNeeded()
                         }
                     }
                 }
@@ -323,8 +335,19 @@ struct RecorderView: View {
                 Slider(value: $scrollSpeed, in: 0.5...2.0, step: 0.1)
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text("提词背景不透明度：\(Int(backgroundOpacity * 100))%")
-                Slider(value: $backgroundOpacity, in: 0.2...1.0, step: 0.05)
+                Text("提词背景不透明度：\(Int(backgroundOpacity * 100))%（0%=全透明）")
+                Slider(value: $backgroundOpacity, in: 0...1.0, step: 0.05)
+            }
+            Toggle("背景虚化（只模糊背景，人物保持清晰）", isOn: $camera.backgroundBlur.enabled)
+            if camera.backgroundBlur.enabled {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("虚化强度：\(Int(camera.backgroundBlur.intensity * 100))%")
+                    Slider(value: $camera.backgroundBlur.intensity, in: 0...1, step: 0.05)
+                        .tint(.yellow)
+                }
+                Text("用人像分割做的近似虚化，不是真单反光学虚化，边缘可能有点毛边；虚化可能有点卡，关掉就好。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
             Toggle("镜像预览（只翻转画面，文字不变）", isOn: $mirrorMode)
             if !follow.statusMessage.isEmpty {
@@ -341,20 +364,44 @@ struct RecorderView: View {
         .padding(.bottom, 180)
     }
 
-    // MARK: - 录像：先停跟读放开麦克风，再倒计时，再开录
+    // MARK: - 每句提词的颜色：已读灰绿 / 正在读亮黄 / 没读灰白
+
+    private func sentenceColor(index: Int) -> Color {
+        if index < currentIndex {
+            return Color.green.opacity(0.75)   // 已经读过的句
+        } else if index == currentIndex {
+            return Color.yellow                // 正在读的句，最显眼
+        } else {
+            return Color.white.opacity(0.55)   // 还没读到的句
+        }
+    }
+
+    // MARK: - 录像：跟读不断，录像时也按实际语速跟
 
     private func toggleRecording() {
         if isRecording {
             camera.stopRecording()
+            // 断开录像音频流喂给跟读的通道
+            camera.onAudioBuffer = nil
             isRecording = false
             // 停录后提词也停住，别让匀速定时器继续往后滚
             stopUniformTimer()
+            // 停录后恢复录像前的跟读（重新用麦克风），继续按说话速度跟
+            if followMode {
+                follow.stopFollowing()
+                follow.startFollowing(sentences: sentences)
+                follow.currentSentenceIndex = currentIndex
+            }
             return
         }
-        // 录像前先停跟读、释放麦克风，避免系统误判“通话中”
-        follow.stopFollowing()
+        // 录像前不停止跟读：倒计时结束、开录的同时，把跟读切到录像音频流
+        // （录像的 AVCaptureAudioDataOutput 直接喂给语音识别，不用
+        // AVAudioEngine 再抢麦克风，所以录像中跟读也能继续工作，
+        // 说快它快、说慢它慢；以前是停跟读改固定 240 字/分钟匀速，
+        // 所以老比他快一拍。）
         stopUniformTimer()
         currentIndex = 0
+        follow.currentSentenceIndex = 0
         // 3-2-1 倒计时（用 Task + MainActor，避免 Timer 闭包改不到 @State 的问题）
         Task { @MainActor in
             countdown = 3
@@ -364,10 +411,25 @@ struct RecorderView: View {
             countdown = 1
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             countdown = nil
+            if followMode, follow.isListening {
+                // 跟读已经在听：切到录像音频流，继续按实际语速跟
+                camera.onAudioBuffer = { [weak follow] buffer in
+                    follow?.feedAudioBuffer(buffer)
+                }
+                follow.switchToExternalAudio()
+            } else if followMode {
+                // 跟读还没启动（授权还在走）：不切外部音频，也不让
+                // 晚到的授权回调在录像中途启动引擎抢麦克风；
+                // 录像中先按实测语速匀速走，停录后恢复正常跟读
+                follow.setEngineSuspended(true)
+            }
             camera.startRecording()
             isRecording = true
-            // 录像中只按匀速走（麦克风已让给录像，跟读不再抢麦）
-            startUniformTimerIfNeeded()
+            // 只有跟读确实没在听（没权限/识别挂了）时，才回落到匀速，
+            // 匀速用录像前测到的实际语速，不用固定 240 字/分钟
+            if !followMode || !follow.isListening {
+                startUniformTimerIfNeeded()
+            }
         }
     }
 
@@ -382,8 +444,12 @@ struct RecorderView: View {
     private func scheduleNextSentence() {
         guard !isPaused, currentIndex < sentences.count else { return }
         let sentence = sentences[currentIndex]
-        // 240 字/分钟 = 4 字/秒，再除以速度倍率
-        let seconds = max(1.0, Double(sentence.count) / (4.0 * scrollSpeed))
+        // 匀速回落的速度用实测语速，不用固定 240 字/分钟：
+        // 跟读开始前按 240 算，录过一段后按测到的实际语速算，
+        // 夹在 150~300 字/分钟之间，再乘速度倍率
+        let measuredWPM = min(300.0, max(150.0, follow.measuredWordsPerMinute))
+        let charsPerSecond = measuredWPM / 60.0 * scrollSpeed
+        let seconds = max(1.0, Double(sentence.count) / charsPerSecond)
         uniformTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { _ in
             guard !isPaused else { return }
             if currentIndex < sentences.count - 1 {
