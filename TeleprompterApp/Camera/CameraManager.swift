@@ -41,9 +41,17 @@ final class CameraManager: NSObject, ObservableObject {
     /// 背景虚化设置（Vision 人像分割，默认关）。预览和录像共用同一份。
     @Published var backgroundBlur = BackgroundBlurSettings.default
 
-    /// 录像音频流回调：录像时跟读不用 AVAudioEngine 抢麦克风，
+    /// 录像音频流回调（首选）：录像时跟读不用 AVAudioEngine 抢麦克风，
     /// 而是直接拿 AVCaptureAudioDataOutput 的音频帧喂给语音识别。
     /// RecorderView 在开录时把它接上，停录时断开。
+    /// 直接传 CMSampleBuffer：request.appendAudioSampleBuffer 本来
+    /// 就是干这个的，不用自己转 PCM——转 PCM 会丢掉 PTS，还容易
+    /// 把采样率/声道搞错。采样率、声道以 CMSampleBuffer 自带的
+    /// 格式描述为准。注意：SFSpeech 不正确处理立体声 PCM，
+    /// iPhone 内置麦克风是单声道，走这条路；非单声道时走下面的
+    /// onAudioBuffer（PCM 回落）。
+    var onAudioSampleBuffer: ((CMSampleBuffer) -> Void)?
+    /// PCM 回落回调（非单声道音频时用）。
     var onAudioBuffer: ((AVAudioPCMBuffer) -> Void)?
 
     enum VideoQuality: String, CaseIterable, Identifiable {
@@ -467,18 +475,32 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     private func processAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
-        // 录像音频流喂跟读：开录时 RecorderView 把 onAudioBuffer 接上，
-        // 这里把每一帧音频转成 PCM 块交给语音识别，跟读就不用
+        // 录像音频流喂跟读：开录时 RecorderView 把 onAudioSampleBuffer
+        // 接上，这里把每一帧 CMSampleBuffer 直接交给语音识别，跟读就不用
         // AVAudioEngine 再抢麦克风，录像中也能按实际语速跟。
+        // 单声道直接喂（appendAudioSampleBuffer）；非单声道才转 PCM
+        // 回落——SFSpeech 不正确处理立体声 PCM。
         // 正在停止时不喂，避免喂给已经收尾的识别任务。
-        if !isStopping, let handler = onAudioBuffer,
-           let pcmBuffer = pcmBuffer(from: sampleBuffer) {
-            handler(pcmBuffer)
+        if !isStopping {
+            if let handler = onAudioSampleBuffer, audioChannelCount(of: sampleBuffer) == 1 {
+                handler(sampleBuffer)
+            } else if let pcmHandler = onAudioBuffer,
+                      let pcmBuffer = pcmBuffer(from: sampleBuffer) {
+                pcmHandler(pcmBuffer)
+            }
         }
         guard !isStopping, isRecording, isWriting, let writer = assetWriter,
               let audioInput = audioWriterInput,
               writer.status == .writing, audioInput.isReadyForMoreMediaData else { return }
         audioInput.append(sampleBuffer)
+    }
+
+    /// 该音频帧的声道数（格式描述里的 mChannelsPerFrame）。
+    /// 拿不到就按 1 算——iPhone 内置麦克风就是单声道。
+    private func audioChannelCount(of sampleBuffer: CMSampleBuffer) -> Int {
+        guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else { return 1 }
+        return Int(asbd.pointee.mChannelsPerFrame)
     }
 
     /// 把 AVCaptureAudioDataOutput 的音频帧转成 AVAudioPCMBuffer，
