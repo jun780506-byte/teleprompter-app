@@ -14,7 +14,10 @@ final class BeautyPreviewView: UIView {
     private var ciContext: CIContext?
     private var latestImage: CIImage?
     private let lock = NSLock()
-    var isFrontCamera = true
+    /// 预览是否水平镜像。由 RecorderView 的镜像开关控制：
+    /// 前摄默认 true（自拍预览镜像，和原相机一致），后摄默认 false。
+    /// 只影响预览画面，不影响成片（成片镜像在 CameraManager 里单独处理）。
+    var previewMirrored = true
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -70,7 +73,7 @@ extension BeautyPreviewView: MTKViewDelegate {
         }
         lock.unlock()
 
-        // 按视图大小等比填充裁剪（竖屏全屏预览），前摄水平镜像
+        // 按视图大小等比填充裁剪（竖屏全屏预览），按镜像开关水平翻转预览
         let drawableSize = view.drawableSize
         let imageRect = image.extent
         let scale = max(drawableSize.width / imageRect.width,
@@ -84,8 +87,8 @@ extension BeautyPreviewView: MTKViewDelegate {
             height: scaledHeight
         )
         var imageToDraw = image
-        if isFrontCamera {
-            // 前摄预览镜像：先水平翻转再画
+        if previewMirrored {
+            // 预览镜像：先水平翻转再画（只翻人物画面，提词文字不在这条管线里）
             imageToDraw = image.transformed(by: CGAffineTransform(scaleX: -1, y: 1)
                 .translatedBy(x: -imageRect.width, y: 0))
             _ = drawRect
@@ -106,16 +109,19 @@ extension BeautyPreviewView: MTKViewDelegate {
 
 struct CameraPreviewView: UIViewRepresentable {
     @ObservedObject var camera: CameraManager
+    /// 镜像开关传进来：true 翻转预览画面，false 显示真实方向。
+    /// 默认值由 RecorderView 按摄像头给（前摄 true，后摄 false）。
+    var previewMirrored: Bool
 
     func makeUIView(context: Context) -> BeautyPreviewView {
         let view = BeautyPreviewView()
-        view.isFrontCamera = (camera.currentPosition == .front)
+        view.previewMirrored = previewMirrored
         camera.previewView = view
         return view
     }
 
     func updateUIView(_ uiView: BeautyPreviewView, context: Context) {
-        uiView.isFrontCamera = (camera.currentPosition == .front)
+        uiView.previewMirrored = previewMirrored
         camera.previewView = uiView
     }
 }
