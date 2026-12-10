@@ -14,10 +14,10 @@ final class BeautyPreviewView: UIView {
     private var ciContext: CIContext?
     private var latestImage: CIImage?
     private let lock = NSLock()
-    /// 预览是否水平镜像。由 RecorderView 的镜像开关控制：
-    /// 前摄默认 true（自拍预览镜像，和原相机一致），后摄默认 false。
-    /// 只影响预览画面，不影响成片（成片镜像在 CameraManager 里单独处理）。
-    var previewMirrored = true
+    // 镜像不在这里翻：CameraManager 在 processVideoSampleBuffer 里
+    // 对美颜后的图只翻一次（预览和录像用同一张翻过的图，所见即所得），
+    // 这里再翻就翻两次、又反回去了。2026-12-10 镜像返工的教训。
+    // 所以这个视图不再有 previewMirrored 属性。
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -73,32 +73,31 @@ extension BeautyPreviewView: MTKViewDelegate {
         }
         lock.unlock()
 
-        // 按视图大小等比填充裁剪（竖屏全屏预览），按镜像开关水平翻转预览
+        // 全屏铺满（aspectFill）：按视图比例从画面中间裁一块，
+        // 刚好填满整个屏幕，上下不留黑条。
+        // 2026-12-10 真机教训：以前这里算了 drawRect 却没用，render 时
+        // 直接把整个屏幕尺寸当成“画面区域”传进去，超出了相机画面的
+        // 实际范围，超出的部分就是黑的——上半屏 1/3 黑条就是这么来的。
+        // 正确做法：bounds 必须是画面 extent 里的一块裁剪区，
+        // CoreImage 会把这块区域铺满整个 texture。
         let drawableSize = view.drawableSize
         let imageRect = image.extent
         let scale = max(drawableSize.width / imageRect.width,
                         drawableSize.height / imageRect.height)
-        let scaledWidth = imageRect.width * scale
-        let scaledHeight = imageRect.height * scale
-        var drawRect = CGRect(
-            x: (drawableSize.width - scaledWidth) / 2,
-            y: (drawableSize.height - scaledHeight) / 2,
-            width: scaledWidth,
-            height: scaledHeight
+        let cropWidth = drawableSize.width / scale
+        let cropHeight = drawableSize.height / scale
+        let cropRect = CGRect(
+            x: imageRect.minX + (imageRect.width - cropWidth) / 2,
+            y: imageRect.minY + (imageRect.height - cropHeight) / 2,
+            width: cropWidth,
+            height: cropHeight
         )
-        var imageToDraw = image
-        if previewMirrored {
-            // 预览镜像：先水平翻转再画（只翻人物画面，提词文字不在这条管线里）
-            imageToDraw = image.transformed(by: CGAffineTransform(scaleX: -1, y: 1)
-                .translatedBy(x: -imageRect.width, y: 0))
-            _ = drawRect
-        }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         context.render(
-            imageToDraw,
+            image,
             to: drawable.texture,
             commandBuffer: nil,
-            bounds: CGRect(x: 0, y: 0, width: drawableSize.width, height: drawableSize.height),
+            bounds: cropRect,
             colorSpace: colorSpace
         )
         drawable.present()
@@ -109,19 +108,16 @@ extension BeautyPreviewView: MTKViewDelegate {
 
 struct CameraPreviewView: UIViewRepresentable {
     @ObservedObject var camera: CameraManager
-    /// 镜像开关传进来：true 翻转预览画面，false 显示真实方向。
-    /// 默认值由 RecorderView 按摄像头给（前摄 true，后摄 false）。
-    var previewMirrored: Bool
+    // 镜像开关不传进来：翻转只在 CameraManager 里做一次，
+    // 预览和录像共用翻过的图，所见即所得。
 
     func makeUIView(context: Context) -> BeautyPreviewView {
         let view = BeautyPreviewView()
-        view.previewMirrored = previewMirrored
         camera.previewView = view
         return view
     }
 
     func updateUIView(_ uiView: BeautyPreviewView, context: Context) {
-        uiView.previewMirrored = previewMirrored
         camera.previewView = uiView
     }
 }
