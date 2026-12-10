@@ -29,6 +29,15 @@ final class CameraManager: NSObject, ObservableObject {
     /// 美颜设置。RecorderView 的滑块直接改这里，预览和录像共用同一份。
     @Published var beauty = BeautySettings.default
 
+    /// 镜像开关（所见即所得，2026-12-10 返工后定版）：
+    /// 开 = 预览翻、录出来的视频也翻；关 = 预览不翻、录出来也不翻。
+    /// 翻转只在 processVideoSampleBuffer 里对美颜后的图做一次，
+    /// 预览和写盘用的是同一张图，所以两边永远一致。
+    /// 千万别再在别处翻：采集连接 isVideoMirrored、写盘 transform、
+    /// 预览 draw 里再翻一次，都会和这里叠加翻两次、又反回去——
+    /// 之前“开和关录出来都是反的”就是这么来的。
+    @Published var mirrorMode = true
+
     /// 背景虚化设置（Vision 人像分割，默认关）。预览和录像共用同一份。
     @Published var backgroundBlur = BackgroundBlurSettings.default
 
@@ -75,7 +84,7 @@ final class CameraManager: NSObject, ObservableObject {
 
     /// 背景虚化用人像分割：只隔 3 帧更新一次 mask（每帧做太耗 CPU，
     /// 会卡、发热），中间帧复用上一次的 mask。mask 和原图是同一帧
-    /// 的像素缓冲对齐的，预览镜像是在画的时候才翻转的，两边一起翻，
+    /// 的像素缓冲对齐的；镜像翻转在虚化之后做，翻的是合成好的整张图，
     /// 所以 mask 不会错位。
     private lazy var personSegmentationRequest: VNGeneratePersonSegmentationRequest = {
         let request = VNGeneratePersonSegmentationRequest()
@@ -203,16 +212,9 @@ final class CameraManager: NSObject, ObservableObject {
         if session.canAddOutput(videoDataOutput) { session.addOutput(videoDataOutput) }
         if let connection = videoDataOutput.connection(with: .video) {
             connection.videoOrientation = .portrait
-            // 镜像 bug 修 2026-12-10：成片永远是反的，根因是两处翻转叠加——
-            // 以前这里 connection.isVideoMirrored = 前摄 true，交给
-            // processVideoSampleBuffer 的帧已经翻过一次，写盘时
-            // videoInput.transform 又翻一次，开关还只管预览、管不到录像，
-            // 所以开/关镜像录出来都是反的。
-            // 正确做法（和苹果原相机一致，预览和录像分开）：
-            //   采集连接永远不镜像，帧就是传感器真实方向；
-            //   预览镜像只在 BeautyPreviewView 里按 mirrorMode 翻一次；
-            //   录像写盘也不翻（transform = .identity），存下来的视频
-            //   永远是正的。开关只管预览，不管成片。
+            // 采集连接永远不镜像：帧就是传感器真实方向。
+            // 镜像的唯一翻转点在 processVideoSampleBuffer（见 mirrorMode），
+            // 预览和录像共用翻过的图，所见即所得。
             connection.isVideoMirrored = false
         }
 
@@ -244,11 +246,9 @@ final class CameraManager: NSObject, ObservableObject {
                 ]
                 let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
                 videoInput.expectsMediaDataInRealTime = true
-                // 录像不镜像：帧已经是传感器真实方向（采集连接不翻转），
-                // 写盘再翻就反了。以前这里前摄加了 -1 翻转，和采集连接的
-                // 翻转叠加，录出来永远是反的。现在一律 .identity，
-                // 前摄/后摄存下来都是正的，和原相机自拍存下来不反一样。
-                // 想看镜像效果只开预览开关，成片不受影响。
+                // 写盘不翻转：镜像已经在 processVideoSampleBuffer 里
+                // 对像素做过了（预览和录像同一张图），这里再翻就翻两次。
+                // transform 永远 .identity。
                 videoInput.transform = .identity
                 let adaptor = AVAssetWriterInputPixelBufferAdaptor(
                     assetWriterInput: videoInput,
@@ -412,6 +412,19 @@ final class CameraManager: NSObject, ObservableObject {
             filtered = BeautyFilter.applyBackgroundBlur(to: filtered, mask: cachedPersonMask, intensity: backgroundBlur.intensity)
         }
 
+        // 1.6) 镜像（所见即所得的唯一翻转点）：开关开就把美颜+虚化后
+        // 的图水平翻一次，预览和录像用的就是这张翻过的图，两边一致。
+        // 注意顺序：必须在背景虚化之后翻——虚化的人像 mask 是按原图
+        // 对齐的，先翻再虚化 mask 就错位了。
+        // 注意美颜关时也要翻：下面写盘那路以前只在美颜开时才渲染
+        // filtered、美颜关时直接写原帧，镜像就丢了。现在翻过的图
+        // 只要开了镜像就走渲染写盘（见下面的 needsRender）。
+        if mirrorMode {
+            let width = filtered.extent.width
+            filtered = filtered.transformed(by: CGAffineTransform(scaleX: -1, y: 1)
+                .translatedBy(x: -width, y: 0))
+        }
+
         // 2) 预览：把美颜后的图交给 Metal 预览视图（每帧都刷新，用户看到的就是带美颜的）
         if let previewView {
             DispatchQueue.main.async { previewView.display(filtered) }
@@ -432,14 +445,20 @@ final class CameraManager: NSObject, ObservableObject {
         }
         guard isWriting, writer.status == .writing, videoInput.isReadyForMoreMediaData else { return }
 
-        if beauty.enabled, beauty.intensity > 0.001 {
+        if (beauty.enabled && beauty.intensity > 0.001) || mirrorMode
+            || (backgroundBlur.enabled && backgroundBlur.intensity > 0.001) {
+            // 美颜/镜像/虚化任何一个开了，都要把处理过的图渲染出来再写盘；
+            // 只有三者全关，才直接写原帧省 CPU。
+            // 以前这里只看美颜开关：美颜关了镜像就丢了，录出来和预览
+            // 不是一张图——这也是“镜像不管用”的原因之一。
             guard let context = ciContext,
                   let pool = adaptor.pixelBufferPool else { return }
             var outputBuffer: CVPixelBuffer?
             guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outputBuffer) == kCVReturnSuccess,
                   let outputBuffer else { return }
             // 注意：竖屏下 CIImage 的 extent 是横向的，渲染时按目标宽高裁剪；
-            // 录像不镜像，方向不再靠 transform 修正（transform 已是 .identity）。
+            // 镜像已经在像素层面做过了，方向不再靠 transform 修正
+            // （transform 已是 .identity）。
             context.render(filtered, to: outputBuffer)
             adaptor.append(outputBuffer, withPresentationTime: presentationTime)
         } else {
