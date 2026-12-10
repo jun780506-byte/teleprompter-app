@@ -35,15 +35,23 @@ final class SpeechFollowManager: NSObject, ObservableObject {
     @Published var restartCount: Int = 0
     @Published var followState: String = "未开始"
     @Published var lastStopReason: String = ""
-    /// 平滑跟读（仿芦笋思路，2026-12-10 重做）：
-    /// 不再靠“对上几个字就跳一句”推进。识别结果只用来估算当前
-    /// 语速和大概位置，主滚动用平滑速度跟随：smoothGlobalPosition
-    /// 是全稿归一化总字数里的平滑位置（浮点），每 0.1 秒按实测语速
-    /// 前进，停顿（2.5 秒没新结果）就停、说快就快；识别校准只做
-    /// 小幅修正，不跳句、不乱跳。currentSentenceIndex /
-    /// currentCharIndex 一律从这个平滑位置换算出来，不再由匹配直接改。
+    /// 平滑跟读（仿芦笋思路，2026-12-10 重做；2026-12-10 Run 36 真机
+    /// 教训后按 Gemini 诊断再修）：识别结果是唯一的位移驱动源，
+    /// targetGlobalPosition 只由识别校准推进；smoothGlobalPosition
+    /// 只是视觉插值，每 0.1 秒向 target 追、永远不超过 target，
+    /// 绝对禁止脱离识别文本盲目累加——之前 smooth 定时器只要有
+    /// 识别回调（哪怕是重复的旧文本）就按估算语速一直往前走，
+    /// 人还在说第 1 句，代码以为到了第 6 句，这就是“幽灵快进”。
+    /// 2.5 秒没新的识别文本（注意：是“新”字，不是任何回调），
+    /// 视觉位置就不动。
     @Published var estimatedCharsPerSecond: Double = 4.0
     @Published var smoothGlobalPosition: Double = 0
+    /// 识别驱动的目标位置（权威位置，只由 matchRecognizedText 推进，
+    /// 只往前）。视觉位置 smooth 只能向它追赶，不能超过它。
+    @Published var targetGlobalPosition: Double = 0
+    /// 距上次“新”识别文本多少秒（诊断区显示）。只有识别文本
+    /// 真的变长/变了才刷新；系统反复回放同一段旧文本不算新。
+    @Published var secondsSinceNewText: Double = 0
 
     var isAvailable: Bool {
         SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")) != nil
@@ -93,9 +101,23 @@ final class SpeechFollowManager: NSObject, ObservableObject {
     /// 平滑跟读的内部状态：上次校准到的全局位置、上次校准时间、
     /// 平滑推进定时器。重启识别时这些都不重置，平滑滚动在重启
     /// 空档里照常按实测语速走，续接无缝。
+    /// （2026-12-10 Gemini 修复：平滑位置不再在重启空档里自己走，
+    /// 它只能向 target 追赶；下面 target 相关状态见 targetGlobalPosition。）
     private var lastMatchedGlobalPosition: Double = 0
     private var lastMatchedTime = Date()
     private var smoothTimer: Timer?
+    /// 上次收到“新”识别文本的时间（文本真的变了才刷新）。
+    /// 旧代码用 lastResultTime：系统反复回放同一段旧文本也会刷新，
+    /// 平滑定时器就永远以为“刚有新结果”，一直盲目往前走。
+    private var lastNewResultTime = Date()
+    /// 上一次识别回调的归一化文本，用来判断这次回调是不是新文本。
+    private var lastRecognizedNormalized: String = ""
+    /// 语速统计锚点：只在目标位置真正推进 >=1 秒后才算一次。
+    /// 旧代码 dt 下限 0.1 秒、delta 是累计字数，字数/0.1 秒直接爆表
+    /// （真机 379 字/分就是这么来的）。现在要求 dt >= 1.0 秒、
+    /// delta <= 20 字才算，夹在 2.0~8.0 字/秒之间。
+    private var speedAnchorTime = Date()
+    private var speedAnchorPosition: Double = 0
     /// 本次重启是不是“报错引起的”：scheduleRestart 时带进来，
     /// restartRecognition 只对报错重启计熔断。
     private var pendingRestartIsError = false
@@ -108,23 +130,38 @@ final class SpeechFollowManager: NSObject, ObservableObject {
     // MARK: - 启动 / 停止
 
     /// 录像开始时调用：把跟读从 AVAudioEngine 麦克风切到录像音频流。
-    /// 识别任务和 request 都不重建，当前句也不重置，只是换个音频来源，
-    /// 所以录像中跟读不断，继续按实际语速跟（说快它快、说慢它慢）。
+    /// 预览和录像绝不共用同一个 recognitionRequest：切流时先
+    /// endAudio、彻底释放旧任务，再建一个全新的（2026-12-10
+    /// Gemini 诊断：AVCapture 音频时间戳不连续会让旧识别内部悄悄
+    /// 重置、bestTranscription 被清空从头识别；两路音频交错喂给
+    /// 同一个 request 也会污染识别。旧代码只换音频来源不重建任务，
+    /// 录像一开识别就从第 1 句重新认、位置全乱）。
+    /// 目标位置、语速、平滑位置都不重置，续着读。
     func switchToExternalAudio() {
-        // 不管 recognitionRequest 是不是刚好在重启的空档里，都先把
-        // 外部音频模式立起来：这样重启的 beginRecognition 看到
-        // usingExternalAudio 是 true，就不会再启动 AVAudioEngine
-        // 抢麦克风；feedAudioBuffer 收到新 request 后自然续上。
+        guard !usingExternalAudio else { return }
         audioEngine.stop()
         audioEngine.inputNode.removeTap(onBus: 0)
         usingExternalAudio = true
         statusMessage = "录像中跟读：按你的语速跟。"
+        guard followingActive else { return }
+        // 彻底拆掉旧任务（代数 +1，旧任务晚到的回调一律丢弃），
+        // 再建新的——不要复用旧 request。
+        recognitionGeneration += 1
+        restartWorkItem?.cancel()
+        restartWorkItem = nil
+        recognitionTask?.cancel()
+        recognitionRequest?.endAudio()
+        recognitionTask = nil
+        recognitionRequest = nil
+        lastRecognizedNormalized = ""
+        beginRecognition()
     }
 
     /// 录像音频流的回调入口：CameraManager 把 AVCaptureAudioDataOutput
     /// 收到的每一帧转成 PCM 音频块后调这里，喂给同一个识别任务。
+    /// 切流空档里 request 还没建好就丢弃这帧，不要喂给旧任务。
     func feedAudioBuffer(_ buffer: AVAudioPCMBuffer) {
-        guard usingExternalAudio else { return }
+        guard usingExternalAudio, recognitionRequest != nil else { return }
         recognitionRequest?.append(buffer)
     }
 
@@ -146,6 +183,12 @@ final class SpeechFollowManager: NSObject, ObservableObject {
         self.preservedTail = ""
         self.followState = "正在启动…"
         self.smoothGlobalPosition = 0
+        self.targetGlobalPosition = 0
+        self.secondsSinceNewText = 0
+        self.lastNewResultTime = Date()
+        self.lastRecognizedNormalized = ""
+        self.speedAnchorTime = Date()
+        self.speedAnchorPosition = 0
         self.lastMatchedGlobalPosition = 0
         self.lastMatchedTime = Date()
         self.estimatedCharsPerSecond = 4.0
@@ -165,11 +208,16 @@ final class SpeechFollowManager: NSObject, ObservableObject {
         }
     }
 
-    /// 回到开头：句序号、句内字数和平滑位置三处一起清零。
+    /// 回到开头：句序号、句内字数、平滑位置和目标位置四处一起清零。
     /// 只清前两处没用，下一次平滑 tick 会按旧平滑位置又拉回去。
     func resetToStart() {
         smoothGlobalPosition = 0
+        targetGlobalPosition = 0
         lastMatchedGlobalPosition = 0
+        speedAnchorPosition = 0
+        speedAnchorTime = Date()
+        lastNewResultTime = Date()
+        lastRecognizedNormalized = ""
         currentSentenceIndex = 0
         currentCharIndex = 0
         estimatedCharsPerSecond = 4.0
@@ -190,8 +238,13 @@ final class SpeechFollowManager: NSObject, ObservableObject {
         currentCharIndex = savedChar
         // 平滑位置也要恢复到同一处，否则下一次平滑 tick 会把
         // 句序号又拉回 0。startFollowing 把它清零了，这里补回来。
+        // 目标位置也要一起恢复：视觉位置只能向目标追赶，目标丢了
+        // 视觉就再也追不上了。
         smoothGlobalPosition = globalPosition(sentenceIndex: index, charIndex: savedChar)
+        targetGlobalPosition = smoothGlobalPosition
         lastMatchedGlobalPosition = smoothGlobalPosition
+        speedAnchorPosition = smoothGlobalPosition
+        speedAnchorTime = Date()
     }
 
     private func beginRecognition() {
@@ -251,14 +304,22 @@ final class SpeechFollowManager: NSObject, ObservableObject {
                 DispatchQueue.main.async {
                     guard generation == self.recognitionGeneration else { return }
                     self.recognizedText = text
-                    self.lastResultTime = Date()
-                    // 收到任何新结果就清零失败计数：能出结果就不算“起不来”。
-                    // 之前只在匹配推进时才清零，识别正常但暂时没对上稿子
-                    // 也会把熔断烧完。
-                    self.consecutiveFailedRestarts = 0
-                    self.preservedTail = String(Self.normalize(text).suffix(120))
-                    self.followState = "在听"
-                    self.matchRecognizedText(text)
+                    // 只有文本真的变了才算“新识别结果”：系统会反复回放
+                    // 同一段旧文本（尤其任务重启/分段提交后），旧代码每次
+                    // 回调都刷新 lastResultTime，平滑定时器就永远以为刚有
+                    // 新结果，一直盲目往前走。文本没变就不刷新、不匹配。
+                    let normalized = Self.normalize(text)
+                    let isNewText = normalized != self.lastRecognizedNormalized
+                    if isNewText {
+                        self.lastRecognizedNormalized = normalized
+                        self.lastResultTime = Date()
+                        self.lastNewResultTime = Date()
+                        // 收到任何新结果就清零失败计数：能出结果就不算“起不来”。
+                        self.consecutiveFailedRestarts = 0
+                        self.preservedTail = String(normalized.suffix(120))
+                        self.followState = "在听"
+                        self.matchRecognizedText(text)
+                    }
                     // 识别结果正常结束（说完一段停顿后系统收尾）：
                     // 任务马上就没了，不断跟读就立刻重启一个，别等看门狗。
                     // 注意：isFinal 的同一次回调里 error 也可能非空，那是
@@ -313,12 +374,11 @@ final class SpeechFollowManager: NSObject, ObservableObject {
         recognitionRequest = nil
         recognitionTask = nil
         isListening = false
-        // 测速：用已匹配字数 / 用时估算语速，夹在 120~360 字/分钟之间，
-        /// 供录像回落到匀速时用（不再用固定 240 字/分钟）
-        if let start = followStartTime, matchedCharacterCount > 0 {
-            let minutes = max(0.05, Date().timeIntervalSince(start) / 60.0)
-            measuredWordsPerMinute = min(360.0, max(120.0, Double(matchedCharacterCount) / minutes))
-        }
+        // 匀速回落的语速直接用平滑跟读的实测语速（已夹在 2~8 字/秒，
+        // 即 120~480 字/分，再夹到 120~360）。旧代码用
+        // matchedCharacterCount / 总用时：匹配回调里字数被重复计入，
+        // 分母又小，算出来的语速会爆表，不要再用它。
+        measuredWordsPerMinute = min(360.0, max(120.0, estimatedCharsPerSecond * 60.0))
     }
 
     // MARK: - 自动重启（任务结束 / 长时间没结果）
@@ -327,11 +387,12 @@ final class SpeechFollowManager: NSObject, ObservableObject {
         watchdogTimer?.invalidate()
         watchdogTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self, self.followingActive, self.isListening else { return }
-            // 10 秒没新识别结果才重启：用户停顿想词 4 秒是常事，4 秒
+            // 10 秒没“新”识别结果才重启：用户停顿想词 4 秒是常事，4 秒
             // 就重启会把任务反复拆了又建。重启也不重置位置，保留
-            // preservedTail，续着读。
-            if Date().timeIntervalSince(self.lastResultTime) > 10.0 {
-                self.lastStopReason = "10 秒没识别结果"
+            // preservedTail，续着读。注意用 lastNewResultTime：系统
+            // 反复回放旧文本不算新，不能靠它续命。
+            if Date().timeIntervalSince(self.lastNewResultTime) > 10.0 {
+                self.lastStopReason = "10 秒没新识别结果"
                 self.scheduleRestart(delay: 0.1, isError: false)
             }
         }
@@ -373,6 +434,9 @@ final class SpeechFollowManager: NSObject, ObservableObject {
         followState = "重启识别中…"
         // 只拆旧任务，不动句子、不动当前句和逐字位置，续着读。
         // preservedTail 留着：新任务第一批结果很短时，匹配还能用它兜底。
+        // 新任务的文本从头开始认，lastRecognizedNormalized 清掉，
+        // 否则新任务第一批文本和旧文本撞上会被当成“没新文本”。
+        lastRecognizedNormalized = ""
         recognitionGeneration += 1
         recognitionTask?.cancel()
         recognitionRequest?.endAudio()
@@ -403,14 +467,67 @@ final class SpeechFollowManager: NSObject, ObservableObject {
         smoothTimer?.invalidate()
         smoothTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self, self.followingActive, self.isListening else { return }
-            // 停顿就停：2.5 秒没新识别结果，平滑位置不动，等用户接着读。
-            // 说快就快：按实测语速前进，语速是识别校准出来的，不是固定值。
-            guard Date().timeIntervalSince(self.lastResultTime) < 2.5 else { return }
+            self.secondsSinceNewText = Date().timeIntervalSince(self.lastNewResultTime)
+            // 视觉位置只能向目标位置追赶，永远不超过目标。
+            // 目标是识别驱动的唯一位移源；视觉自己一字也不许往前加。
+            // 差距超过 3 句：视觉和目标脱节了（之前是幽灵快进攒出来的，
+            // 或是目标一次跳得太远），直接贴回去，不要无限积累。
+            let gap = self.smoothGlobalPosition - self.targetGlobalPosition
+            if gap > self.threeSentenceLength(after: self.targetGlobalPosition) {
+                self.smoothGlobalPosition = self.targetGlobalPosition
+                self.syncIndicesFromSmooth()
+                return
+            }
+            let behind = self.targetGlobalPosition - self.smoothGlobalPosition
+            if behind > self.threeSentenceLength(after: self.smoothGlobalPosition) {
+                // 目标甩开视觉 3 句以上：贴到目标所在句的句首，
+                // 不要让视觉在后面慢慢追 3 句。
+                self.smoothGlobalPosition = self.targetGlobalPosition - self.sentenceLengthContaining(self.targetGlobalPosition)
+                if self.smoothGlobalPosition < 0 { self.smoothGlobalPosition = 0 }
+                self.syncIndicesFromSmooth()
+                return
+            }
+            guard behind > 0 else { return }
+            // 停顿就停：2.5 秒没“新”识别文本，视觉位置不动。
+            // 注意是 lastNewResultTime，不是任何回调都刷新的 lastResultTime。
+            guard Date().timeIntervalSince(self.lastNewResultTime) < 2.5 else { return }
             let total = self.totalNormalizedLength
             guard total > 0 else { return }
-            self.smoothGlobalPosition = min(total, self.smoothGlobalPosition + self.estimatedCharsPerSecond * 0.1)
+            // 每步最多走到目标，不能超过目标——这一步就是反幽灵快进的锁。
+            let step = min(behind, self.estimatedCharsPerSecond * 0.1)
+            self.smoothGlobalPosition = min(total, self.smoothGlobalPosition + step)
             self.syncIndicesFromSmooth()
         }
+    }
+
+    /// 从某个全局位置往后 3 句的总字数（用来判断视觉/目标是否脱节）。
+    private func threeSentenceLength(after position: Double) -> Double {
+        var remaining = position
+        var count = 0
+        var total = 0.0
+        for sentence in normalizedSentences {
+            let len = Double(sentence.count)
+            if remaining >= len {
+                remaining -= len
+                continue
+            }
+            total += len - remaining
+            remaining = 0
+            count += 1
+            if count >= 3 { break }
+        }
+        return max(total, 1.0)
+    }
+
+    /// 某个全局位置所在那句的字数。
+    private func sentenceLengthContaining(_ position: Double) -> Double {
+        var remaining = position
+        for sentence in normalizedSentences {
+            let len = Double(sentence.count)
+            if remaining < len { return len }
+            remaining -= len
+        }
+        return Double(normalizedSentences.last?.count ?? 0)
     }
 
     /// 把平滑位置换算回句序号/句内字数。位置只往前、不往后退。
@@ -431,35 +548,41 @@ final class SpeechFollowManager: NSObject, ObservableObject {
         currentCharIndex = normalizedSentences.last?.count ?? 0
     }
 
-    /// 识别校准：只做小幅修正，不跳句。matchedGlobal 是识别算出的
-    /// 大概位置；差距 <= 3 个字直接贴上去，差距大就按一半、每次
-    /// 最多 10 个字追过去，几次校准后自然追上；永远不往后退。
-    /// 同时用这次校准的位移/用时更新实测语速（指数平滑，夹在
-    /// 1.0~7.0 字/秒之间，即 60~420 字/分钟）。
+    /// 识别校准：把识别算出的大概位置写进目标位置（target），
+    /// 视觉位置 smooth 随后向它追赶。目标只往前、不往后退；
+    /// 单次突进最多 15 个字——识别一次跳 5 句是假信号（比如重启后
+    /// 文本从头开始认、子串在后面好几句里都对得上），15 字封顶，
+    /// 下次校准再继续追，几次就追上了，不会一次飞到第 6 句。
+    /// 语速只用长周期统计：目标真正推进了、且距上次统计锚点
+    /// >= 1.0 秒、单次推进 <= 20 字才算一次，字数/时间，夹在
+    /// 2.0~8.0 字/秒之间。旧代码 dt 下限 0.1 秒、delta 是累计字数，
+    /// 5 个字/0.1 秒就敢算出 50 字/秒再夹到 7，379 字/分就是这么来的。
     private func calibrateToMatch(sentenceIndex: Int, charIndex: Int) {
         let matchedGlobal = globalPosition(sentenceIndex: sentenceIndex, charIndex: charIndex)
-        guard matchedGlobal > smoothGlobalPosition else {
-            // 识别位置落后于平滑位置：不往后退，只更新语速参考。
+        guard matchedGlobal > targetGlobalPosition else {
+            // 识别位置落后于目标：不往后退，语速也不更新。
             lastMatchedGlobalPosition = max(lastMatchedGlobalPosition, matchedGlobal)
             return
         }
         let now = Date()
-        let dt = max(0.1, now.timeIntervalSince(lastMatchedTime))
-        let delta = matchedGlobal - lastMatchedGlobalPosition
-        if delta > 0, delta < 100 {
-            let instant = delta / dt
-            let clamped = min(7.0, max(1.0, instant))
+        let delta = matchedGlobal - targetGlobalPosition
+        // 单次突进封顶 15 字，剩下的下次校准再追。
+        let cappedDelta = min(delta, 15.0)
+        // 语速：长周期统计，dt >= 1.0 秒、delta <= 20 字才算。
+        let dt = now.timeIntervalSince(speedAnchorTime)
+        if dt >= 1.0, cappedDelta > 0, cappedDelta <= 20.0 {
+            let instant = cappedDelta / dt
+            let clamped = min(8.0, max(2.0, instant))
             estimatedCharsPerSecond = estimatedCharsPerSecond * 0.7 + clamped * 0.3
+            speedAnchorTime = now
+            speedAnchorPosition = targetGlobalPosition + cappedDelta
         }
-        lastMatchedGlobalPosition = matchedGlobal
+        targetGlobalPosition += cappedDelta
+        lastMatchedGlobalPosition = targetGlobalPosition
         lastMatchedTime = now
-        let gap = matchedGlobal - smoothGlobalPosition
-        if gap <= 3 {
-            smoothGlobalPosition = matchedGlobal
-        } else {
-            smoothGlobalPosition += min(gap * 0.5, 10.0)
-        }
-        syncIndicesFromSmooth()
+        // 注意：这里只改目标，不直接改句序号/句内字数。
+        // 句序号一律从视觉位置 smooth 换算出来，视觉向目标追赶，
+        // 追到了才换句——识别一次校准不会让界面瞬间跳句。
     }
 
     // MARK: - 匹配：识别文字 -> 当前句
