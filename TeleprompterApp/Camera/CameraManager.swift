@@ -392,13 +392,70 @@ final class CameraManager: NSObject, ObservableObject {
 
     // MARK: - 帧处理：美颜 -> 预览 + 写盘
 
+    /// 竖屏目标尺寸（宽×高）：1080p 档是 1080x1920，4K 档是 2160x3840。
+    /// 和 AVAssetWriter 的宽高是同一对数，预览和录像共用。
+    private var portraitTargetSize: (width: Int, height: Int) {
+        (videoQuality.height, videoQuality.width)
+    }
+
+    /// 把一帧归一化成竖屏目标尺寸（aspectFill 裁剪 + 缩放到目标尺寸，
+    /// extent 永远是 (0, 0, 目标宽, 目标高)）。
+    /// 根因：sessionPreset 是 16:9 横向（.hd1920x1080），
+    /// AVCaptureVideoDataOutput 交出来的像素缓冲永远是 1920x1080 横向，
+    /// connection.videoOrientation = .portrait 只改元数据、不改缓冲尺寸。
+    /// 旧代码把这张横向图直接拿去预览裁剪、直接 render 进 1080x1920
+    /// 的写盘缓冲：预览按横向图算裁剪、写盘按 1:1 往竖屏缓冲里贴，
+    /// 两边都对不上竖屏 9:16，录出来带黑边、画面不完整、脸被裁。
+    /// 所以在源头（美颜/虚化/镜像之前）就归一化成竖屏，之后美颜、
+    /// 虚化 mask、镜像翻转、预览、写盘看到的都是同一张竖屏图，
+    /// 预览满了录出来也满，录出来满了预览也满。
+    private func portraitFrame(from image: CIImage) -> CIImage {
+        let extent = image.extent
+        guard extent.width > 0, extent.height > 0,
+              extent.width.isFinite, extent.height.isFinite else { return image }
+        let targetWidth = CGFloat(portraitTargetSize.width)
+        let targetHeight = CGFloat(portraitTargetSize.height)
+        let targetAspect = targetWidth / targetHeight
+        // 已经是竖屏目标尺寸（或比例一致）：直接返回，不重复裁剪。
+        if abs(extent.width / extent.height - targetAspect) < 0.01,
+           abs(extent.width - targetWidth) < 1.0,
+           abs(extent.height - targetHeight) < 1.0 {
+            return image
+        }
+        let imageAspect = extent.width / extent.height
+        let cropRect: CGRect
+        if imageAspect > targetAspect {
+            // 横向来源：左右裁，留中间 9:16 的竖条，上下完整。
+            let cropWidth = extent.height * targetAspect
+            cropRect = CGRect(x: extent.minX + (extent.width - cropWidth) / 2,
+                              y: extent.minY,
+                              width: cropWidth,
+                              height: extent.height)
+        } else {
+            // 纵向来源（比例比目标瘦）：上下裁，留中间。
+            let cropHeight = extent.width / targetAspect
+            cropRect = CGRect(x: extent.minX,
+                              y: extent.minY + (extent.height - cropHeight) / 2,
+                              width: extent.width,
+                              height: cropHeight)
+        }
+        let cropped = image.cropped(to: cropRect)
+        // 先把裁剪区原点移到 (0,0)，再缩放到目标尺寸。
+        let transform = CGAffineTransform(translationX: -cropRect.minX, y: -cropRect.minY)
+            .concatenating(CGAffineTransform(scaleX: targetWidth / cropRect.width,
+                                             y: targetHeight / cropRect.height))
+        return cropped.transformed(by: transform)
+    }
+
     private func processVideoSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
+        // 0) 先归一化成竖屏 1080x1920（或 4K 2160x3840）：之后的美颜、
+        //    虚化、镜像、预览、写盘全部用这张竖屏图，方向只在这里定一次。
+        let ciImage = portraitFrame(from: CIImage(cvPixelBuffer: pixelBuffer))
         // 1) 先取当前美颜设置（主线程改滑块，这里只读）
         let beauty = self.beauty
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
         var filtered = BeautyFilter.apply(to: ciImage, settings: beauty)
 
         // 1.5) 背景虚化（开关默认关）：用人像分割抠出人，只模糊背景。
@@ -464,10 +521,14 @@ final class CameraManager: NSObject, ObservableObject {
             var outputBuffer: CVPixelBuffer?
             guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outputBuffer) == kCVReturnSuccess,
                   let outputBuffer else { return }
-            // 注意：竖屏下 CIImage 的 extent 是横向的，渲染时按目标宽高裁剪；
-            // 镜像已经在像素层面做过了，方向不再靠 transform 修正
-            // （transform 已是 .identity）。
-            context.render(filtered, to: outputBuffer)
+            // 注意：filtered 在源头已经归一化成竖屏目标尺寸
+            // （1080x1920 或 4K 2160x3840），和写盘缓冲尺寸完全一致。
+            // 这里用 bounds 显式指定：把 filtered.extent 完整映射到
+            // 整个缓冲，不留黑边、不裁切。旧代码用不带 bounds 的
+            // render，横向图往竖屏缓冲里贴，录出来就是不完整的。
+            context.render(filtered, to: outputBuffer,
+                           bounds: filtered.extent,
+                           colorSpace: CGColorSpaceCreateDeviceRGB())
             adaptor.append(outputBuffer, withPresentationTime: presentationTime)
         } else {
             adaptor.append(pixelBuffer, withPresentationTime: presentationTime)
