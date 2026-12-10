@@ -69,20 +69,17 @@ struct RecorderView: View {
                     ScrollView(.vertical, showsIndicators: false) {
                         VStack(alignment: .leading, spacing: 18) {
                             ForEach(Array(sentences.enumerated()), id: \.offset) { index, sentence in
-                                // 读到哪句、那句就变一个颜色，更显眼：
-                                // 已读过 = 灰绿色，正在读 = 亮黄色加粗，没读 = 灰白。
-                                // 背景全透明时也看得清：文字自带黑色阴影描边。
-                                Text(sentence)
-                                    .font(.system(size: fontSize, weight: index == currentIndex ? .bold : .semibold))
-                                    .foregroundStyle(sentenceColor(index: index))
+                                // 逐字高亮（2026-12-10 真机反馈：不要整句变颜色）：
+                                // 字体颜色全是白字不变，只给读到的字加高亮背景——
+                                // 已读的字是淡黄高亮，正在读的那个字是亮一点的
+                                // 柔和黄高亮，没读到的字不高亮。颜色特意调柔和，
+                                // 不用刺眼的纯黄底黑字。
+                                highlightedSentence(sentence, index: index)
+                                    .font(.system(size: fontSize, weight: .semibold))
+                                    .foregroundStyle(.white)
                                     .shadow(color: .black.opacity(0.85), radius: 2, x: 0, y: 1)
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
-                                    .background(
-                                        index == currentIndex
-                                            ? Color.black.opacity(0.35)
-                                            : Color.clear
-                                    )
                                     .cornerRadius(8)
                                     .id(index)
                             }
@@ -137,6 +134,7 @@ struct RecorderView: View {
                     Button {
                         currentIndex = 0
                         follow.currentSentenceIndex = 0
+                        follow.currentCharIndex = 0
                     } label: {
                         Label("回开头", systemImage: "arrow.counterclockwise")
                     }
@@ -349,7 +347,7 @@ struct RecorderView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            Toggle("镜像预览（只翻转画面，文字不变）", isOn: $mirrorMode)
+            Toggle("镜像预览（只翻转画面，文字不变；录像存下来永远是正的，和原相机一样）", isOn: $mirrorMode)
             if !follow.statusMessage.isEmpty {
                 Text(follow.statusMessage)
                     .font(.footnote)
@@ -364,16 +362,59 @@ struct RecorderView: View {
         .padding(.bottom, 180)
     }
 
-    // MARK: - 每句提词的颜色：已读灰绿 / 正在读亮黄 / 没读灰白
+    // MARK: - 逐字高亮：白字不变，只给读到的字加高亮背景
+    //
+    // 已读的字：淡黄高亮（yellow 35%）；正在读的那个字：亮一点的柔和黄高亮；
+    // 没读到的字：不高亮。字体颜色全是白字，不变色。
+    // 位置来自 SpeechFollowManager.currentCharIndex（归一化字数，去标点），
+    // 这里再按原句里的标点位置换算回原字，标点本身不计入字数、跟着前后字走。
+    // 位置估不准时宁可少高亮几个字，也不要乱跳：readCount 超出句长就按整句算。
 
-    private func sentenceColor(index: Int) -> Color {
+    private func highlightedSentence(_ sentence: String, index: Int) -> Text {
+        let readCount: Int
         if index < currentIndex {
-            return Color.green.opacity(0.75)   // 已经读过的句
+            readCount = Int.max  // 已经读过的句：整句都是已读高亮
         } else if index == currentIndex {
-            return Color.yellow                // 正在读的句，最显眼
+            readCount = follow.currentCharIndex
         } else {
-            return Color.white.opacity(0.55)   // 还没读到的句
+            readCount = 0  // 还没读到的句：不高亮
         }
+        let parts = splitSentence(sentence, readNormalizedCount: readCount)
+        // 用 AttributedString 拼三段（不能用 Text + Text：带背景的 Text
+        // 拼不起来，而且 HStack 拼三段长句换行会断）。一段一个背景色，
+        // 整句一个 Text，换行正常。
+        var readAttr = AttributedString(parts.read)
+        readAttr.backgroundColor = Color.yellow.opacity(0.35)
+        var currentAttr = AttributedString(parts.current)
+        currentAttr.backgroundColor = Color(red: 1.0, green: 0.85, blue: 0.35).opacity(0.85)
+        let unreadAttr = AttributedString(parts.unread)
+        var attr = readAttr + currentAttr + unreadAttr
+        attr.foregroundColor = .white
+        return Text(attr)
+    }
+
+    /// 把一句按“已读 / 正在读的那个字 / 未读”切成三段。
+    /// readNormalizedCount 是归一化字数（去标点，和跟读管理器里的一致）。
+    private func splitSentence(_ sentence: String, readNormalizedCount: Int) -> (read: String, current: String, unread: String) {
+        let chars = Array(sentence)
+        guard !chars.isEmpty else { return ("", "", "") }
+        let punctuation = "，。！？、；：,.!?;: \n\t「」『』（）()《》\"'“”‘’·…—-"
+        var countedIndices: [Int] = []
+        for (i, ch) in chars.enumerated() where !punctuation.contains(ch) {
+            countedIndices.append(i)
+        }
+        let total = countedIndices.count
+        let readCount = min(max(readNormalizedCount, 0), total)
+        var readEnd = 0
+        if readCount > 0 { readEnd = countedIndices[readCount - 1] + 1 }
+        let read = String(chars[0..<readEnd])
+        guard readCount < total else { return (read, "", "") }
+        // 正在读的那个字：readCount 之后第一个实字，它前面的标点也一起高亮
+        let currentIndexInChars = countedIndices[readCount]
+        let current = String(chars[readEnd...currentIndexInChars])
+        let unreadStart = currentIndexInChars + 1
+        let unread = unreadStart < chars.count ? String(chars[unreadStart...]) : ""
+        return (read, current, unread)
     }
 
     // MARK: - 录像：跟读不断，录像时也按实际语速跟
@@ -402,6 +443,7 @@ struct RecorderView: View {
         stopUniformTimer()
         currentIndex = 0
         follow.currentSentenceIndex = 0
+        follow.currentCharIndex = 0
         // 3-2-1 倒计时（用 Task + MainActor，避免 Timer 闭包改不到 @State 的问题）
         Task { @MainActor in
             countdown = 3
@@ -454,6 +496,7 @@ struct RecorderView: View {
             guard !isPaused else { return }
             if currentIndex < sentences.count - 1 {
                 currentIndex += 1
+                follow.currentCharIndex = 0
                 scheduleNextSentence()
             }
         }
