@@ -19,7 +19,10 @@ struct RecorderView: View {
     @State private var fontSize: Double = 36
     @State private var scrollSpeed: Double = 1.0        // 匀速倍率 0.5x ~ 2x
     @State private var backgroundOpacity: Double = 0.75 // 提词条背景不透明度
-    @State private var mirrorMode = false               // 配合提词器硬件反着显示
+    // 镜像预览开关：只翻转相机预览画面，提词文字永远正着读。
+    // 前摄默认开（和原相机自拍预览一致），后摄默认关；切换前后摄时
+    // 按新摄像头重置为默认值。成片的镜像逻辑在 CameraManager 里，不动。
+    @State private var mirrorMode = true
     @State private var followMode = true                // 默认智能跟读
     @State private var showSettings = false
     @State private var showBeauty = false
@@ -37,7 +40,8 @@ struct RecorderView: View {
     var body: some View {
         ZStack {
             // 1) 美颜后的相机预览（全屏）
-            CameraPreviewView(camera: camera)
+            // 镜像开关只传给预览：翻转的是人物画面，提词文字是独立图层，不受影响。
+            CameraPreviewView(camera: camera, previewMirrored: mirrorMode)
                 .ignoresSafeArea()
 
             // 2) 提词浮层（只显示，不录制）
@@ -83,7 +87,9 @@ struct RecorderView: View {
                         .padding(.vertical, 120)
                     }
                     .background(Color.black.opacity(backgroundOpacity))
-                    .scaleEffect(x: mirrorMode ? -1 : 1, y: 1) // 镜像模式：配合提词器硬件
+                    // 注意：这里以前用横向翻转变换翻转提词文字，是 bug——
+                    // 文字被翻成反字、人物却不动。提词文字永远不翻转，
+                    // 镜像只由上面的 CameraPreviewView 处理。
                     .onChange(of: currentIndex) { _, newValue in
                         withAnimation(.easeInOut(duration: 0.4)) {
                             proxy.scrollTo(newValue, anchor: .center)
@@ -210,6 +216,8 @@ struct RecorderView: View {
             }
         }
         .onAppear {
+            // 前摄默认镜像开，后摄默认镜像关（和原相机一致）
+            mirrorMode = (camera.currentPosition == .front)
             camera.checkPermissionAndStart()
             if followMode { follow.startFollowing(sentences: sentences) }
             else { startUniformTimerIfNeeded() }
@@ -219,6 +227,11 @@ struct RecorderView: View {
             follow.stopFollowing()
             if camera.isRecording { camera.stopRecording() }
             camera.stopSession()
+        }
+        // 切换前后摄时，镜像开关重置为新摄像头的默认值：
+        // 前摄开（自拍预览镜像），后摄关（真实方向）
+        .onChange(of: camera.currentPosition) { _, newValue in
+            mirrorMode = (newValue == .front)
         }
         .onChange(of: camera.lastSavedVideoURL) { _, newValue in
             if newValue != nil {
@@ -313,7 +326,7 @@ struct RecorderView: View {
                 Text("提词背景不透明度：\(Int(backgroundOpacity * 100))%")
                 Slider(value: $backgroundOpacity, in: 0.2...1.0, step: 0.05)
             }
-            Toggle("镜像模式（配合提词器硬件）", isOn: $mirrorMode)
+            Toggle("镜像预览（只翻转画面，文字不变）", isOn: $mirrorMode)
             if !follow.statusMessage.isEmpty {
                 Text(follow.statusMessage)
                     .font(.footnote)
