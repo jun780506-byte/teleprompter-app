@@ -15,15 +15,15 @@ struct SpeechRateEstimator {
     }
 
     private var samples: [Sample] = []
-    /// 默认 3.5 字/秒（210 字/分），适配中文自然口播。
-    private(set) var rate: Double = 3.5
+    /// 默认 3.0 字/秒（180 字/分），稳重适配中文口播，绝不抢跑。
+    private(set) var rate: Double = 3.0
 
-    static let minRate: Double = 1.8   // 108 字/分（慢速清晰口播）
-    static let maxRate: Double = 5.5   // 330 字/分（快速口播）
+    static let minRate: Double = 1.5   // 90 字/分（慢速清晰口播）
+    static let maxRate: Double = 4.5   // 270 字/分（较快口播）
 
     mutating func reset() {
         samples.removeAll()
-        rate = 3.5
+        rate = 3.0
     }
 
     mutating func add(audioTime: Double, position: Double) {
@@ -51,8 +51,8 @@ struct SpeechRateEstimator {
             let dp = samples[i].position - samples[i - 1].position
             if dt >= 2.0, dp > 0 {
                 let r = dp / dt
-                // 丢弃成段滞后回来导致的瞬时 > 6.0 字/秒异常峰值
-                if r <= 6.0 {
+                // 丢弃成段滞后回来导致的瞬时 > 5.5 字/秒异常峰值
+                if r <= 5.5 {
                     rates.append(r)
                 }
             }
@@ -63,7 +63,7 @@ struct SpeechRateEstimator {
             let dp = last.position - first.position
             if dt >= 2.0, dp > 0 {
                 let r = dp / dt
-                if r <= 6.0 {
+                if r <= 5.5 {
                     rates.append(r)
                 }
             }
