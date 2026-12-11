@@ -1,5 +1,41 @@
 # 改动说明与验收核对（CHANGES.md）
 
+## Run 57：跟读“指哪打哪”调速（有把握就快、没把握就停）
+
+用户真机测 Run 56 反馈“有一点慢，能不能指哪打哪”。根因不是识别慢，是显示释放慢：Run 56 确认队列逐字滴出硬上限 4.0 字/秒、单帧 0.3 字，队列常积压 8~15 字，显示要 3~5 秒才追上刚读完的位置。本次只调跟读速度，界面保持 Run 56 暖光摄影棚改版不变，不改 Bundle ID（`com.liu.teleprompter`），不引入第三方 SDK 或新权限。
+
+### 一、Run 57 改动文件与内容
+
+1. `TeleprompterApp/Speech/TeleprompterTracker.swift`（主改）
+   - 新增直通快车道 snap：`snapMinConfidence = 0.90`、`snapMaxSpanLength = 6`、`snapMaxIntervalSeconds = 1.0`。新确认同时满足置信度 >= 0.90、连续紧贴 `match.start <= alignedPosition + 1`、span <= 6 字、距上次确认 <= 1.0 秒时，`snapTo(match.position)` 同步把 `drippedPosition` 与 `displayPosition` 置为已确认位置，不进确认队列、不受滴出限速和单帧步长约束。直通目标永远是已确认的 `alignedPosition`，绝不超前到用户还没读到的字。
+   - 前方仍有滞后积压（`alignedPosition - drippedPosition > 1.0`）时不直接清空队列跳字，该小段以 `ConfirmedSpan.isInstant = true` 入队，等前方积压滴完衔接时在 `stepDisplay` 里立即释放。
+   - 积压追赶提速：`hardMaxDripRate` 4.0 -> 6.5 字/秒，新增 `minBacklogDripRate = 4.0`，`maxSingleFrameStep` 0.3 -> 0.35 字/帧（20Hz）。队列非空时按积压量分档滴速：积压 >= 8 字用 6.5 字/秒、4~8 字用 5.5 字/秒、更小至少 4.0 字/秒（不能只靠 `estimatedRate`，语速估算上限 4.5 字/秒，只靠它滴速永远到不了 6.5）。显示上限仍是已确认位置，提速只缩短滞后、不能产生超前；滞后大段仍走滴出不直通，只是约 1~2 秒追完 12 字积压。
+   - 重同步/长跳一律不直通：跳跃 > 30 字的连续大段、长片段重对齐、两步确认重同步（`resyncAndEnqueue` / `forceResync`）全部 `isInstant: false` 走滴出。
+   - 刹车不变：预测 `maxLookaheadChars = 2.0` 字、`maxLookaheadSeconds = 0.5` 秒、限当前句 `endOffset` 内不跨句，超时或无新识别归零；队列空且无新确认显示原地停住。`ConfirmDecision.accepted` 新增 `isSnapped` 标记供上层同步显示。
+
+2. `TeleprompterApp/Speech/SpeechFollowManager.swift`（仅诊断行与直通同步）
+   - 接受直通确认时调用既有 `syncPublishedIndices()` 立即同步句号/字号到界面，不等下一帧滴出。
+   - 诊断行新增“瞬/滴”标记（`tracker.isRecentSnap() ? "瞬" : "滴"`，最近 2 秒内直通过显示“瞬”），其余诊断字段和重试按钮不动。
+
+3. 未动文件（界面冻结与刹车保留）
+   - 界面：`TeleprompterTheme.swift`、`ContentView.swift`、`EditorView.swift`、`RecorderView.swift` 未动。
+   - `Camera/`、`Models/`、`Info.plist`、`project.pbxproj`、`.github/workflows/build-ipa.yml` 未动。
+   - `SpeechRateEstimator.swift` 一个字未动（采样跨度 >= 2 秒、中值滤波、夹 1.5~4.5 字/秒、默认 3.0、丢弃 > 5.5 字/秒脉冲）；`ScriptAligner.swift` 未动（2 字就跟、同音容错、数字转口语保留）；45 秒轮换、两步重同步保留。
+
+### 二、三条要求对照
+
+1. 指哪打哪：新鲜、高置信、连续的小确认直通到位（四条件见上），不排队、不滴出。
+2. 积压快速追赶：滴出上限 6.5 字/秒、单帧 0.35 字，有积压至少 4.0 字/秒；显示不超已确认位置，不会冲到用户前面再等。
+3. 没把握就停：预测仍 2 字/0.5 秒不跨句、超时归零；无新识别显示停住；语速估算不动，避免重蹈 Run 36/53 语速爆表。
+
+### 三、验证边界（如实汇报）
+
+- 静态检查：括号配对、引用完整性（`ConfirmDecision.accepted` 三参数调用点、`ConfirmedSpan.isInstant` 全部构造点、`isRecentSnap` / `snapTo` 定义与调用）已核对；界面文件未动。VM 为 Linux 无 Xcode，编译靠 GitHub Actions。
+- 必须真机验证（没经过用户真机测试就不算修好）：慢速逐字读是否逐字跟上、正常/快速读是否超前、停顿 3~5 秒是否停住不提前亮下一句、识别滞后一大段回来是否不乱跳且快速追上、长稿 3~5 分钟后半段是否仍灵敏、全屏/美颜/镜像/保存成片是否正常。
+
+---
+
+
 ## Run 56：跟读“说一句跟一句、说一字到一字”防超前改造 + 暖光摄影棚全新改版
 
 本次围绕 Run 56 两条目标实施，不改 Bundle ID（`com.liu.teleprompter`）、不引入第三方 SDK 或新权限，未触碰 `CameraManager.swift`、`BeautyFilter.swift`、`BeautyPreviewView.swift`、`Info.plist` 与 `.github/workflows/build-ipa.yml`。
