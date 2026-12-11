@@ -3,7 +3,6 @@ import CoreImage
 import MetalKit
 import Photos
 import UIKit
-import Vision
 
 // MARK: - 相机 + 录像管理器
 //
@@ -24,10 +23,22 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var errorMessage: String?
     @Published var lastSavedVideoURL: URL?
     @Published var currentPosition: AVCaptureDevice.Position = .front
-    @Published var videoQuality: VideoQuality = .hd1080p
+    @Published var videoQuality: VideoQuality = .hd1080p {
+        didSet {
+            stateLock.lock()
+            _qualitySnapshot = videoQuality
+            stateLock.unlock()
+        }
+    }
 
     /// 美颜设置。RecorderView 的滑块直接改这里，预览和录像共用同一份。
-    @Published var beauty = BeautySettings.default
+    @Published var beauty = BeautySettings.default {
+        didSet {
+            stateLock.lock()
+            _beautySnapshot = beauty
+            stateLock.unlock()
+        }
+    }
 
     /// 镜像开关（所见即所得，2026-12-10 返工后定版）：
     /// 开 = 预览翻、录出来的视频也翻；关 = 预览不翻、录出来也不翻。
@@ -36,10 +47,13 @@ final class CameraManager: NSObject, ObservableObject {
     /// 千万别再在别处翻：采集连接 isVideoMirrored、写盘 transform、
     /// 预览 draw 里再翻一次，都会和这里叠加翻两次、又反回去——
     /// 之前“开和关录出来都是反的”就是这么来的。
-    @Published var mirrorMode = true
-
-    /// 背景虚化设置（Vision 人像分割，默认关）。预览和录像共用同一份。
-    @Published var backgroundBlur = BackgroundBlurSettings.default
+    @Published var mirrorMode = true {
+        didSet {
+            stateLock.lock()
+            _mirrorSnapshot = mirrorMode
+            stateLock.unlock()
+        }
+    }
 
     /// 录像音频流回调（首选）：录像时跟读不用 AVAudioEngine 抢麦克风，
     /// 而是直接拿 AVCaptureAudioDataOutput 的音频帧喂给语音识别。
@@ -90,22 +104,14 @@ final class CameraManager: NSObject, ObservableObject {
     private var sessionStartTime: CMTime?
     private var isWriting = false
 
-    /// 背景虚化用人像分割：只隔 3 帧更新一次 mask（每帧做太耗 CPU，
-    /// 会卡、发热），中间帧复用上一次的 mask。mask 和原图是同一帧
-    /// 的像素缓冲对齐的；镜像翻转在虚化之后做，翻的是合成好的整张图，
-    /// 所以 mask 不会错位。
-    private lazy var personSegmentationRequest: VNGeneratePersonSegmentationRequest = {
-        let request = VNGeneratePersonSegmentationRequest()
-        request.qualityLevel = .balanced
-        return request
-    }()
-    private var cachedPersonMask: CIImage?
-    private var videoFrameCounter = 0
+    private let stateLock = NSLock()
+    private var _beautySnapshot = BeautySettings.default
+    private var _mirrorSnapshot = true
+    private var _qualitySnapshot: VideoQuality = .hd1080p
+
     /// 正在停止录像：stopRecording 一开始就置位，视频/音频回调看到它就
-    /// 立刻丢弃帧，不再往 writer 里 append；随后 stopRecording 会等
-    /// 已在途的帧排空，才调 finishWriting。
-    /// （修 2026-12-10 保存闪退：原来 stop 时正在 render/append 的帧
-    /// 会撞上 finishWriting，AVFoundation 直接抛异常闪退。）
+    /// 立刻丢弃往 writer 写入的帧；随后 stopRecording 会等已在途的帧排空，
+    /// 才调 finishWriting。
     private var isStopping = false
 
     override init() {
@@ -123,11 +129,12 @@ final class CameraManager: NSObject, ObservableObject {
     func checkPermissionAndStart() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            startSession()
+            requestAudioPermissionAndStart()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                if granted { self?.startSession() }
-                else {
+                if granted {
+                    self?.requestAudioPermissionAndStart()
+                } else {
                     DispatchQueue.main.async {
                         self?.errorMessage = "请在设置里打开相机权限，否则无法录像。"
                     }
@@ -137,6 +144,19 @@ final class CameraManager: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 self.errorMessage = "相机权限未打开，请在设置里打开。"
             }
+        }
+    }
+
+    private func requestAudioPermissionAndStart() {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            startSession()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+                self?.startSession()
+            }
+        default:
+            startSession()
         }
     }
 
@@ -159,42 +179,79 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     func switchCamera() {
+        let nextPosition: AVCaptureDevice.Position = (currentPosition == .front) ? .back : .front
+        currentPosition = nextPosition
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.currentPosition = (self.currentPosition == .front) ? .back : .front
-            self.configureSession()
-        }
-        DispatchQueue.main.async { [weak self] in
-            self?.objectWillChange.send()
+            self.configureSession(position: nextPosition)
         }
     }
 
     func setQuality(_ quality: VideoQuality) {
-        videoQuality = quality
+        if videoQuality != quality {
+            videoQuality = quality
+        }
         sessionQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isRecording else { return }
             self.session.beginConfiguration()
             if self.session.canSetSessionPreset(quality.sessionPreset) {
                 self.session.sessionPreset = quality.sessionPreset
+            }
+            if let connection = self.videoDataOutput.connection(with: .video) {
+                self.applyPortraitConnectionSettings(connection)
             }
             self.session.commitConfiguration()
         }
     }
 
-    private func configureSession() {
+    private func applyPortraitConnectionSettings(_ connection: AVCaptureConnection) {
+        if #available(iOS 17.0, *) {
+            if connection.isVideoRotationAngleSupported(90) {
+                connection.videoRotationAngle = 90
+            }
+        } else {
+            if connection.isVideoOrientationSupported {
+                connection.videoOrientation = .portrait
+            }
+        }
+        // 采集连接永远不镜像：帧就是传感器真实方向。
+        // 镜像的唯一翻转点在 processVideoSampleBuffer（见 mirrorMode）。
+        if connection.isVideoMirroringSupported {
+            connection.isVideoMirrored = false
+        }
+    }
+
+    private func configureAudioSession() {
+        let audioSession = AVAudioSession.sharedInstance()
+        try? audioSession.setCategory(
+            .playAndRecord,
+            mode: .videoRecording,
+            options: [.defaultToSpeaker, .allowBluetooth]
+        )
+        try? audioSession.setActive(true)
+    }
+
+    private func configureSession(position: AVCaptureDevice.Position? = nil) {
+        configureAudioSession()
+        session.automaticallyConfiguresApplicationAudioSession = false
         session.beginConfiguration()
         defer { session.commitConfiguration() }
+
+        stateLock.lock()
+        let activeQuality = _qualitySnapshot
+        stateLock.unlock()
+        let activePosition = position ?? currentPosition
 
         // 清掉旧输入/输出，重建（切换前后摄、改清晰度都走这里）
         for input in session.inputs { session.removeInput(input) }
         for output in session.outputs { session.removeOutput(output) }
-        if session.canSetSessionPreset(videoQuality.sessionPreset) {
-            session.sessionPreset = videoQuality.sessionPreset
+        if session.canSetSessionPreset(activeQuality.sessionPreset) {
+            session.sessionPreset = activeQuality.sessionPreset
         }
 
         // 视频输入
         guard let videoDevice = AVCaptureDevice.default(
-            .builtInWideAngleCamera, for: .video, position: currentPosition
+            .builtInWideAngleCamera, for: .video, position: activePosition
         ), let videoDeviceInput = try? AVCaptureDeviceInput(device: videoDevice),
               session.canAddInput(videoDeviceInput) else {
             DispatchQueue.main.async { self.errorMessage = "找不到摄像头。" }
@@ -203,7 +260,7 @@ final class CameraManager: NSObject, ObservableObject {
         session.addInput(videoDeviceInput)
         videoInput = videoDeviceInput
 
-        // 音频输入（跟读和录音都要用麦克风，录像时跟读会先停掉再开录，见 RecorderView）
+        // 音频输入（预览跟读和录像共享同一路 AVCaptureAudioDataOutput，彻底不抢麦克风）
         if let audioDevice = AVCaptureDevice.default(for: .audio),
            let audioDeviceInput = try? AVCaptureDeviceInput(device: audioDevice),
            session.canAddInput(audioDeviceInput) {
@@ -219,11 +276,7 @@ final class CameraManager: NSObject, ObservableObject {
         videoDataOutput.setSampleBufferDelegate(self, queue: videoOutputQueue)
         if session.canAddOutput(videoDataOutput) { session.addOutput(videoDataOutput) }
         if let connection = videoDataOutput.connection(with: .video) {
-            connection.videoOrientation = .portrait
-            // 采集连接永远不镜像：帧就是传感器真实方向。
-            // 镜像的唯一翻转点在 processVideoSampleBuffer（见 mirrorMode），
-            // 预览和录像共用翻过的图，所见即所得。
-            connection.isVideoMirrored = false
+            applyPortraitConnectionSettings(connection)
         }
 
         // 音频帧输出
@@ -241,15 +294,18 @@ final class CameraManager: NSObject, ObservableObject {
             self.recordingURL = url
             do {
                 let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+                self.stateLock.lock()
+                let activeQuality = self._qualitySnapshot
+                self.stateLock.unlock()
                 // 竖屏：宽高互换（1080p 竖屏就是 1080x1920）
-                let width = self.videoQuality.height
-                let height = self.videoQuality.width
+                let width = activeQuality.height
+                let height = activeQuality.width
                 let videoSettings: [String: Any] = [
                     AVVideoCodecKey: AVVideoCodecType.h264,
                     AVVideoWidthKey: width,
                     AVVideoHeightKey: height,
                     AVVideoCompressionPropertiesKey: [
-                        AVVideoAverageBitRateKey: self.videoQuality == .hd4K ? 20_000_000 : 10_000_000
+                        AVVideoAverageBitRateKey: activeQuality == .hd4K ? 20_000_000 : 10_000_000
                     ]
                 ]
                 let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
@@ -395,7 +451,10 @@ final class CameraManager: NSObject, ObservableObject {
     /// 竖屏目标尺寸（宽×高）：1080p 档是 1080x1920，4K 档是 2160x3840。
     /// 和 AVAssetWriter 的宽高是同一对数，预览和录像共用。
     private var portraitTargetSize: (width: Int, height: Int) {
-        (videoQuality.height, videoQuality.width)
+        stateLock.lock()
+        let q = _qualitySnapshot
+        stateLock.unlock()
+        return (q.height, q.width)
     }
 
     /// 把一帧归一化成竖屏目标尺寸（aspectFill 裁剪 + 缩放到目标尺寸，
@@ -465,51 +524,26 @@ final class CameraManager: NSObject, ObservableObject {
         let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
 
         // 0) 先归一化成竖屏 1080x1920（或 4K 2160x3840）：之后的美颜、
-        //    虚化、镜像、预览、写盘全部用这张竖屏图，方向只在这里定一次。
+        //    镜像、预览、写盘全部用这张竖屏图，方向只在这里定一次。
         let ciImage = portraitFrame(from: CIImage(cvPixelBuffer: pixelBuffer))
-        // 1) 先取当前美颜设置（主线程改滑块，这里只读）
-        let beauty = self.beauty
+        // 1) 线程安全地读取美颜和镜像快照
+        stateLock.lock()
+        let beauty = _beautySnapshot
+        let mirror = _mirrorSnapshot
+        stateLock.unlock()
+
         var filtered = BeautyFilter.apply(to: ciImage, settings: beauty)
 
-        // 1.5) 背景虚化（开关默认关）：用人像分割抠出人，只模糊背景。
-        // 分割只隔 3 帧更新一次 mask，中间帧复用；分割失败就用上一次
-        // 的 mask，实在没有 mask 就不虚化，不影响正常录像。
-        if backgroundBlur.enabled, backgroundBlur.intensity > 0.001 {
-            videoFrameCounter += 1
-            if videoFrameCounter % 3 == 0 {
-                let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-                try? handler.perform([personSegmentationRequest])
-                if let observation = personSegmentationRequest.results?.first as? VNPixelBufferObservation {
-                    let maskBuffer = observation.pixelBuffer
-                    let mask = CIImage(cvPixelBuffer: maskBuffer)
-                    let scaleX = filtered.extent.width / mask.extent.width
-                    let scaleY = filtered.extent.height / mask.extent.height
-                    cachedPersonMask = mask.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
-                }
-            }
-            filtered = BeautyFilter.applyBackgroundBlur(to: filtered, mask: cachedPersonMask, intensity: backgroundBlur.intensity)
-        }
-
-        // 1.6) 镜像（所见即所得的唯一翻转点）：开关开就把美颜+虚化后
-        // 的图水平翻一次，预览和录像用的就是这张翻过的图，两边一致。
-        // 注意顺序：必须在背景虚化之后翻——虚化的人像 mask 是按原图
-        // 对齐的，先翻再虚化 mask 就错位了。
-        // 注意美颜关时也要翻：下面写盘那路以前只在美颜开时才渲染
-        // filtered、美颜关时直接写原帧，镜像就丢了。现在翻过的图
-        // 只要开了镜像就走渲染写盘（见下面的 needsRender）。
-        if mirrorMode {
-            // 显式矩阵：x -> (minX + maxX) - x，extent 原地左右翻，
-            // 原点不动。旧写法 S(-1).translatedBy(-width) 同样有
-            // 链式顺序问题，移位过的图翻完原点更偏。
+        // 1.5) 镜像（所见即所得的唯一翻转点）：开关开就把美颜后的图水平翻一次，
+        // 预览和录像用的就是这张翻过的图，两边一致。
+        if mirror {
             let minX = filtered.extent.minX
             let maxX = filtered.extent.maxX
             filtered = filtered.transformed(by: CGAffineTransform(a: -1, b: 0, c: 0, d: 1,
                                                                    tx: minX + maxX, ty: 0))
         }
 
-        // 兜底：美颜/虚化滤镜可能让 extent 原点漂移（CIMix 等输出
-        // extent 不保证回原点）；预览和写盘都要求 extent 严格等于
-        // (0, 0, 目标宽, 目标高），漂了就重新归一化一次，保证
+        // 兜底：美颜滤镜可能让 extent 原点漂移，漂了就重新归一化一次，保证
         // 预览满、录出来也满，两边永远是同一张图。
         let targetRect = CGRect(x: 0, y: 0,
                                 width: CGFloat(portraitTargetSize.width),
@@ -523,9 +557,7 @@ final class CameraManager: NSObject, ObservableObject {
             DispatchQueue.main.async { previewView.display(filtered) }
         }
 
-        // 3) 录像：美颜后渲染成新的像素缓冲再写盘；没开美颜就直接写原帧，省 CPU
-        //    isStopping 置位后（正在停止）立刻丢弃，不再 append——
-        //    否则这帧可能撞上 finishWriting 而闪退。
+        // 3) 录像：美颜后渲染成新的像素缓冲再写盘；没开美颜和镜像就直接写原帧，省 CPU
         guard !isStopping, isRecording, let writer = assetWriter,
               let videoInput = videoWriterInput,
               let adaptor = pixelBufferAdaptor else { return }
@@ -538,8 +570,7 @@ final class CameraManager: NSObject, ObservableObject {
         }
         guard isWriting, writer.status == .writing, videoInput.isReadyForMoreMediaData else { return }
 
-        if (beauty.enabled && beauty.intensity > 0.001) || mirrorMode
-            || (backgroundBlur.enabled && backgroundBlur.intensity > 0.001) {
+        if (beauty.enabled && beauty.intensity > 0.001) || mirror {
             // 美颜/镜像/虚化任何一个开了，都要把处理过的图渲染出来再写盘；
             // 只有三者全关，才直接写原帧省 CPU。
             // 以前这里只看美颜开关：美颜关了镜像就丢了，录出来和预览
@@ -565,20 +596,14 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     private func processAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
-        // 录像音频流喂跟读：开录时 RecorderView 把 onAudioSampleBuffer
-        // 接上，这里把每一帧 CMSampleBuffer 直接交给语音识别，跟读就不用
-        // AVAudioEngine 再抢麦克风，录像中也能按实际语速跟。
-        // 单声道直接喂（appendAudioSampleBuffer）；非单声道才转 PCM
-        // 回落——SFSpeech 不正确处理立体声 PCM。
-        // 正在停止时不喂，避免喂给已经收尾的识别任务。
-        if !isStopping {
-            if let handler = onAudioSampleBuffer, audioChannelCount(of: sampleBuffer) == 1 {
-                handler(sampleBuffer)
-            } else if let pcmHandler = onAudioBuffer,
-                      let pcmBuffer = pcmBuffer(from: sampleBuffer) {
-                pcmHandler(pcmBuffer)
-            }
+        // 音频流全程喂给语音识别（预览与录像共用同一路，不再和 AVAudioEngine 抢麦克风）
+        if let handler = onAudioSampleBuffer, audioChannelCount(of: sampleBuffer) == 1 {
+            handler(sampleBuffer)
+        } else if let pcmHandler = onAudioBuffer,
+                  let pcmBuffer = monoPCMBuffer(from: sampleBuffer) {
+            pcmHandler(pcmBuffer)
         }
+
         guard !isStopping, isRecording, isWriting, let writer = assetWriter,
               let audioInput = audioWriterInput,
               writer.status == .writing, audioInput.isReadyForMoreMediaData else { return }
@@ -593,35 +618,51 @@ final class CameraManager: NSObject, ObservableObject {
         return Int(asbd.pointee.mChannelsPerFrame)
     }
 
-    /// 把 AVCaptureAudioDataOutput 的音频帧转成 AVAudioPCMBuffer，
-    /// 供 SFSpeechRecognizer 用。采集到的一般是 16 位 PCM 单声道。
-    /// 注意：不用 CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer，
-    /// 那个函数在 Swift 里要求一串参数标签，写错就编不过（#25 就是
-    /// 这么挂的）；直接从 CMBlockBuffer 取连续数据指针，标签明确，
-    /// 取不到就返回 nil，跟读回落到匀速，不影响录像。
-    private func pcmBuffer(from sampleBuffer: CMSampleBuffer) -> AVAudioPCMBuffer? {
+    /// 把多声道 AVCaptureAudioDataOutput 音频帧转为单声道 AVAudioPCMBuffer，供 SFSpeechRecognizer 使用。
+    private func monoPCMBuffer(from sampleBuffer: CMSampleBuffer) -> AVAudioPCMBuffer? {
         guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc),
-              let audioFormat = AVAudioFormat(streamDescription: asbd) else { return nil }
+              let srcFormat = AVAudioFormat(streamDescription: asbd) else { return nil }
         let frameCount = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
         guard frameCount > 0,
-              let pcmBuffer = AVAudioPCMBuffer(pcmFormat: audioFormat, frameCapacity: frameCount),
               let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return nil }
-        pcmBuffer.frameLength = frameCount
+
+        let channels = max(1, Int(srcFormat.channelCount))
+        guard let monoFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: srcFormat.sampleRate,
+            channels: 1,
+            interleaved: false
+        ), let monoBuffer = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: frameCount) else {
+            return nil
+        }
+        monoBuffer.frameLength = frameCount
+
         var totalLength = 0
         var dataPointer: UnsafeMutablePointer<Int8>?
         let status = CMBlockBufferGetDataPointer(
             dataBuffer, atOffset: 0, lengthAtOffsetOut: nil,
-            totalLengthOut: &totalLength, dataPointerOut: &dataPointer)
-        guard status == noErr, let src = dataPointer else { return nil }
-        if let dst = pcmBuffer.int16ChannelData {
-            memcpy(dst[0], src, min(totalLength, Int(frameCount) * MemoryLayout<Int16>.size * Int(audioFormat.channelCount)))
-        } else if let dst = pcmBuffer.floatChannelData {
-            memcpy(dst[0], src, min(totalLength, Int(frameCount) * MemoryLayout<Float>.size * Int(audioFormat.channelCount)))
-        } else {
-            return nil
+            totalLengthOut: &totalLength, dataPointerOut: &dataPointer
+        )
+        guard status == noErr, let srcRaw = dataPointer, let dst = monoBuffer.int16ChannelData else { return nil }
+
+        if srcFormat.commonFormat == .pcmFormatInt16 {
+            srcRaw.withMemoryRebound(to: Int16.self, capacity: Int(frameCount) * channels) { srcPtr in
+                for i in 0..<Int(frameCount) {
+                    dst[0][i] = srcPtr[i * channels]
+                }
+            }
+            return monoBuffer
+        } else if srcFormat.commonFormat == .pcmFormatFloat32 {
+            srcRaw.withMemoryRebound(to: Float.self, capacity: Int(frameCount) * channels) { srcPtr in
+                for i in 0..<Int(frameCount) {
+                    let clamped = max(-1.0, min(1.0, srcPtr[i * channels]))
+                    dst[0][i] = Int16(clamped * Float(Int16.max))
+                }
+            }
+            return monoBuffer
         }
-        return pcmBuffer
+        return nil
     }
 }
 
