@@ -13,6 +13,11 @@
 		111111111111111111111104 /* CameraManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 111111111111111111111204; };
 		111111111111111111111105 /* BeautyPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 111111111111111111111205; };
 		111111111111111111111106 /* SpeechFollowManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 111111111111111111111206; };
+		111111111111111111111115 /* TextNormalizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 111111111111111111111217; };
+		111111111111111111111116 /* ScriptAligner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 111111111111111111111218; };
+		111111111111111111111117 /* SpeechRateEstimator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 111111111111111111111219; };
+		111111111111111111111118 /* TeleprompterTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 111111111111111111111220; };
+		111111111111111111111119 /* SpeechRecognitionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 111111111111111111111221; };
 		111111111111111111111107 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 111111111111111111111207; };
 		111111111111111111111108 /* EditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 111111111111111111111208; };
 		111111111111111111111109 /* RecorderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 111111111111111111111209; };
@@ -30,6 +35,11 @@
 		111111111111111111111204 /* CameraManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraManager.swift; sourceTree = "<group>"; };
 		111111111111111111111205 /* BeautyPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BeautyPreviewView.swift; sourceTree = "<group>"; };
 		111111111111111111111206 /* SpeechFollowManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechFollowManager.swift; sourceTree = "<group>"; };
+		111111111111111111111217 /* TextNormalizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextNormalizer.swift; sourceTree = "<group>"; };
+		111111111111111111111218 /* ScriptAligner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScriptAligner.swift; sourceTree = "<group>"; };
+		111111111111111111111219 /* SpeechRateEstimator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechRateEstimator.swift; sourceTree = "<group>"; };
+		111111111111111111111220 /* TeleprompterTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeleprompterTracker.swift; sourceTree = "<group>"; };
+		111111111111111111111221 /* SpeechRecognitionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechRecognitionManager.swift; sourceTree = "<group>"; };
 		111111111111111111111207 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		111111111111111111111208 /* EditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorView.swift; sourceTree = "<group>"; };
 		111111111111111111111209 /* RecorderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecorderView.swift; sourceTree = "<group>"; };
@@ -78,6 +88,11 @@
 		111111111111111111111403 /* Speech */ = {
 			isa = PBXGroup;
 			children = (
+				111111111111111111111217 /* TextNormalizer.swift */,
+				111111111111111111111218 /* ScriptAligner.swift */,
+				111111111111111111111219 /* SpeechRateEstimator.swift */,
+				111111111111111111111220 /* TeleprompterTracker.swift */,
+				111111111111111111111221 /* SpeechRecognitionManager.swift */,
 				111111111111111111111206 /* SpeechFollowManager.swift */,
 			);
 			path = Speech;
@@ -199,6 +214,11 @@
 				111111111111111111111104 /* CameraManager.swift in Sources */,
 				111111111111111111111105 /* BeautyPreviewView.swift in Sources */,
 				111111111111111111111106 /* SpeechFollowManager.swift in Sources */,
+				111111111111111111111115 /* TextNormalizer.swift in Sources */,
+				111111111111111111111116 /* ScriptAligner.swift in Sources */,
+				111111111111111111111117 /* SpeechRateEstimator.swift in Sources */,
+				111111111111111111111118 /* TeleprompterTracker.swift in Sources */,
+				111111111111111111111119 /* SpeechRecognitionManager.swift in Sources */,
 				111111111111111111111107 /* ContentView.swift in Sources */,
 				111111111111111111111108 /* EditorView.swift in Sources */,
 				111111111111111111111109 /* RecorderView.swift in Sources */,
