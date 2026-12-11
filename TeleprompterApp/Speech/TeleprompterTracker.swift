@@ -1,21 +1,48 @@
 import Foundation
 
-// MARK: - 位置追踪器（三层严格分离）
+// MARK: - 位置追踪器（确认队列逐字释放 + 零抢跑显示）
 //
-// 1. confirmedPosition：唯一权威位置，仅由对齐模块在识别匹配成功时推进（或用户重置）。
-// 2. predictedPosition：短时预测位置（最多超前 confirmed 3.5 字、最多持续 0.75 秒），
-//    用于填补系统语音识别 300~600ms 的流式返回延迟；超过 0.75 秒没有新确认就原地停住。
-// 3. displayPosition：显示平滑位置，只增不减（绝不回退或跳跃），以 20Hz 定时器逐字向目标追赶，
-//    每个 tick 最多前进 0.45 字，确保逐字高亮严格连续、不跳字不闪烁。
+// Run 56 核心原则（说一句跟一句、说一个字到一个字，宁可慢半拍绝不抢跑）：
+// 1. alignedPosition：对齐模块最新确认的权威全局位置（滑动窗口、语速采样、上下文提示以此为准）。
+// 2. confirmedQueue（确认队列）+ drippedPosition：滞后一次回来一大段时，不一次推给显示，
+//    而是先入队，再按实测语速逐字释放（硬上限 4.0 字/秒 = 240 字/分，单帧 <= 0.3 字）。
+// 3. predictedPosition：仅作受限短时微预测（<= 2.0 字、<= 0.5 秒、绝不跨句），
+//    超过 0.5 秒无新确认立即归零；且 displayPosition 只跟 drippedPosition 走，不靠预测往前跑。
+// 4. displayPosition：20Hz 平滑显示位置，只增不减，队列空且无新识别时原地停住不动。
 
 struct TeleprompterTracker {
-    private(set) var confirmedPosition: Int = 0
+    struct ConfirmedSpan {
+        let start: Int
+        let end: Int
+        let receivedAt: Date
+    }
+
+    static let hardMaxDripRate: Double = 4.0   // 240 字/分
+    static let maxSingleFrameStep: Double = 0.3 // 20Hz 下单帧最多推进 0.3 字
+    static let maxLookaheadChars: Double = 2.0  // 预测最多超前 2 字
+    static let maxLookaheadSeconds: Double = 0.5 // 超过 0.5 秒无新确认预测归零
+
+    /// 对齐器已确认的前沿位置（用于对齐窗口与语速估算）。
+    private(set) var alignedPosition: Int = 0
+    /// 从确认队列逐字释放出来的已确认显示目标（只增不减）。
+    private(set) var drippedPosition: Double = 0
+    /// 当前已逐字释放给显示的整数确认位置。
+    var confirmedPosition: Int { Int(drippedPosition) }
+
+    /// 短时微预测位置（严格限制 <= +2 字、<= 0.5 秒、不跨句，超时即归零）。
     private(set) var predictedPosition: Double = 0
+    /// 最终显示位置：只跟随 drippedPosition，不靠预测往前跑。
     private(set) var displayPosition: Double = 0
 
+    private(set) var confirmedQueue: [ConfirmedSpan] = []
     private(set) var lastConfirmTime: Date = Date()
+    private(set) var lastNewRecognitionTime: Date = Date()
     private(set) var currentSentenceIndex: Int = 0
     private(set) var currentCharIndex: Int = 0
+
+    var pendingDripCount: Int {
+        max(0, alignedPosition - Int(drippedPosition))
+    }
 
     /// 防死锁两步跳跃候选：遇到 > 30 字的非连续前向命中时先不直接跳，
     /// 记录为候选；只有后续连续独立识别持续在该处往后推进才确认重同步。
@@ -29,12 +56,19 @@ struct TeleprompterTracker {
 
     mutating func reset(to globalPosition: Int = 0, document: ScriptDocument) {
         let clamped = max(0, min(globalPosition, document.globalChars.count))
-        confirmedPosition = clamped
+        confirmedQueue.removeAll()
+        alignedPosition = clamped
+        drippedPosition = Double(clamped)
         predictedPosition = Double(clamped)
         displayPosition = Double(clamped)
         lastConfirmTime = Date()
+        lastNewRecognitionTime = Date()
         pendingJump = nil
         syncDisplayIndices(document: document)
+    }
+
+    mutating func noteRecognitionActivity(now: Date = Date()) {
+        lastNewRecognitionTime = now
     }
 
     enum ConfirmDecision {
@@ -44,46 +78,46 @@ struct TeleprompterTracker {
         case ignoredBehind
     }
 
-    /// 根据对齐结果决定是否推进 `confirmedPosition`。
+    /// 根据对齐结果决定是否把新确认 span 推入确认队列。
     mutating func evaluateAlignment(
         match: AlignmentMatch,
         longMatchProvider: () -> AlignmentMatch?,
         document: ScriptDocument,
         now: Date = Date()
     ) -> ConfirmDecision {
-        guard match.position > confirmedPosition else {
+        guard match.position > alignedPosition else {
             return .ignoredBehind
         }
 
-        let jump = match.position - confirmedPosition
+        let jump = match.position - alignedPosition
         if jump <= 30 {
             pendingJump = nil
-            commitConfirmed(match.position, now: now)
+            enqueueConfirmed(upTo: match.position, now: now)
             return .accepted(match: match, isResyncJump: false)
         }
 
         // 跳跃 > 30 字：必须先区分“滞后回来一大段连续文本”与“真乱跳”
-        // A) 尾部匹配本身从 confirmed 附近连续起始，且高置信度
-        if match.start <= confirmedPosition + 4, match.matchedLength >= 8, match.confidence >= 0.82 {
+        // A) 尾部匹配本身从 alignedPosition 附近连续起始，且高置信度 -> 入队逐字滴出
+        if match.start <= alignedPosition + 4, match.matchedLength >= 8, match.confidence >= 0.82 {
             pendingJump = nil
-            commitConfirmed(match.position, now: now)
+            enqueueConfirmed(upTo: match.position, now: now)
             return .accepted(match: match, isResyncJump: false)
         }
 
-        // B) 用更长识别片段（最近 120 字）检查是否从 confirmed 附近连续覆盖过来
+        // B) 用更长识别片段（最近 120 字）检查是否从 alignedPosition 附近连续覆盖过来 -> 入队逐字滴出
         if let longMatch = longMatchProvider(),
-           longMatch.position > confirmedPosition,
-           longMatch.start <= confirmedPosition + 6,
+           longMatch.position > alignedPosition,
+           longMatch.start <= alignedPosition + 6,
            longMatch.position >= match.position - 4,
            longMatch.matchedLength >= 10,
            longMatch.confidence >= 0.82 {
             pendingJump = nil
-            commitConfirmed(longMatch.position, now: now)
+            enqueueConfirmed(upTo: longMatch.position, now: now)
             return .accepted(match: longMatch, isResyncJump: false)
         }
 
         // C) 非连续远距离命中：单次直接拒绝，防止乱跳；
-        //    但若用户真实跳过了一整段，则通过“连续推进一致”两步验证后允许安全重同步，避免永久卡死。
+        //    若用户真实跳段，经“连续推进一致”两步确认后跳过未读空白区，再对新段逐字释放。
         if let existing = pendingJump,
            match.start >= existing.targetPosition - 12,
            match.end > existing.latestEnd,
@@ -95,7 +129,7 @@ struct TeleprompterTracker {
             pendingJump = updated
             if updated.confirmations >= 2, now.timeIntervalSince(updated.firstSeenAt) >= 0.8 {
                 pendingJump = nil
-                commitConfirmed(match.position, now: now)
+                resyncAndEnqueue(matchStart: match.start, matchEnd: match.position, document: document, now: now)
                 return .accepted(match: match, isResyncJump: true)
             }
             return .candidatePending(target: match.position)
@@ -114,20 +148,42 @@ struct TeleprompterTracker {
 
     /// 强行重同步（仅用于长时间卡死时在更宽窗口连续二次验证通过后的恢复）。
     mutating func forceResync(to position: Int, document: ScriptDocument, now: Date = Date()) {
-        let clamped = max(confirmedPosition, min(position, document.globalChars.count))
-        confirmedPosition = clamped
-        predictedPosition = max(predictedPosition, Double(clamped))
+        let clamped = max(alignedPosition, min(position, document.globalChars.count))
+        confirmedQueue.removeAll()
+        alignedPosition = clamped
+        drippedPosition = Double(clamped)
+        predictedPosition = Double(clamped)
+        displayPosition = Double(clamped)
         lastConfirmTime = now
         pendingJump = nil
+        syncDisplayIndices(document: document)
     }
 
-    private mutating func commitConfirmed(_ newPosition: Int, now: Date) {
-        confirmedPosition = max(confirmedPosition, newPosition)
-        predictedPosition = max(predictedPosition, Double(confirmedPosition))
+    private mutating func enqueueConfirmed(upTo newPosition: Int, now: Date) {
+        guard newPosition > alignedPosition else { return }
+        confirmedQueue.append(ConfirmedSpan(start: alignedPosition, end: newPosition, receivedAt: now))
+        alignedPosition = newPosition
         lastConfirmTime = now
     }
 
-    /// 20Hz（0.05s）显示平滑推进。返回值表示当前显示的句号或字号是否发生变化。
+    private mutating func resyncAndEnqueue(matchStart: Int, matchEnd: Int, document: ScriptDocument, now: Date) {
+        let cap = document.globalChars.count
+        let clampedEnd = max(alignedPosition, min(matchEnd, cap))
+        let safeStart = max(Int(drippedPosition), min(matchStart, clampedEnd))
+        confirmedQueue.removeAll()
+        drippedPosition = Double(safeStart)
+        displayPosition = max(displayPosition, Double(safeStart))
+        predictedPosition = drippedPosition
+        alignedPosition = safeStart
+        if clampedEnd > safeStart {
+            confirmedQueue.append(ConfirmedSpan(start: safeStart, end: clampedEnd, receivedAt: now))
+            alignedPosition = clampedEnd
+        }
+        lastConfirmTime = now
+    }
+
+    /// 20Hz（0.05s）确认队列释放与平滑显示推进。
+    /// 返回值表示当前显示的句号或字号是否发生变化。
     @discardableResult
     mutating func stepDisplay(
         estimatedRate: Double,
@@ -135,40 +191,47 @@ struct TeleprompterTracker {
         dt: Double = 0.05,
         now: Date = Date()
     ) -> Bool {
-        let sinceConfirm = now.timeIntervalSince(lastConfirmTime)
         let capPos = Double(document.globalChars.count)
+        // 释放与追赶速度均不得超过实测语速，且任何情况下硬上限 4.0 字/秒
+        let speedLimit = min(Self.hardMaxDripRate, max(SpeechRateEstimator.minRate, estimatedRate))
+        let maxFrameStep = min(Self.maxSingleFrameStep, speedLimit * dt)
 
-        // 短时预测：最多超前 confirmed 3.5 字、最多持续 0.75 秒；
-        // 注意：预测停住时不把 predictedPosition 往回拉到 displayPosition 之下，
-        // 避免高亮倒退或抖动！
-        let shortLookahead: Double
-        if sinceConfirm <= 0.75 {
-            let lead = min(3.5, estimatedRate * sinceConfirm)
-            shortLookahead = Double(confirmedPosition) + lead
-        } else {
-            shortLookahead = Double(confirmedPosition)
+        // 1) 确认队列逐字滴出（confirmed drip）
+        while let head = confirmedQueue.first, drippedPosition >= Double(head.end) - 0.0001 {
+            drippedPosition = min(capPos, Double(head.end))
+            confirmedQueue.removeFirst()
+        }
+        if let head = confirmedQueue.first {
+            let spanEnd = min(capPos, Double(head.end))
+            drippedPosition = min(spanEnd, drippedPosition + maxFrameStep)
+            if drippedPosition >= spanEnd - 0.0001 {
+                drippedPosition = spanEnd
+                confirmedQueue.removeFirst()
+            }
         }
 
-        let target = min(capPos, max(displayPosition, shortLookahead))
-        predictedPosition = target
+        // 2) 短时微预测：最多超前 2 字、0.5 秒内、绝不跨出当前句；超时或无新识别立即归零
+        let sinceConfirm = now.timeIntervalSince(lastConfirmTime)
+        let sinceNewRecognition = now.timeIntervalSince(lastNewRecognitionTime)
+        if confirmedQueue.isEmpty,
+           sinceConfirm <= Self.maxLookaheadSeconds,
+           sinceNewRecognition <= Self.maxLookaheadSeconds {
+            let sentenceIdx = document.sentenceIndex(atDisplayPosition: drippedPosition)
+            let sentenceEnd = sentenceIdx < document.sentences.count
+                ? Double(document.sentences[sentenceIdx].endOffset)
+                : capPos
+            let lead = min(Self.maxLookaheadChars, speedLimit * sinceConfirm)
+            predictedPosition = min(capPos, sentenceEnd, drippedPosition + lead)
+        } else {
+            predictedPosition = drippedPosition
+        }
 
+        // 3) 显示只能由已确认识别驱动：displayPosition 只准跟着 drippedPosition 走，
+        //    绝不靠 predictedPosition 往前跑，无新确认立刻原地停住。
+        let target = min(capPos, max(displayPosition, drippedPosition))
         let diff = target - displayPosition
-        if diff > 0.02 {
-            // 追赶速度分级但逐字平滑：
-            // 小差距跟紧实测语速（rate * 1.25）；大滞后（滞后回来一大段）平滑加速追赶但不跨字跳变。
-            let speedPerSec: Double
-            if diff > 25 {
-                speedPerSec = 9.0
-            } else if diff > 12 {
-                speedPerSec = 7.0
-            } else if diff > 5 {
-                speedPerSec = max(5.2, estimatedRate * 1.35)
-            } else {
-                speedPerSec = max(3.0, estimatedRate * 1.25)
-            }
-            // 单帧步长封顶 0.45 字（20Hz 下每次 Int(displayPosition) 最多 +1，严格逐字推进）
-            let maxStep = min(0.45, speedPerSec * dt)
-            let step = min(diff, maxStep)
+        if diff > 0.001 {
+            let step = min(diff, maxFrameStep)
             displayPosition = min(capPos, displayPosition + step)
         }
 
@@ -177,7 +240,7 @@ struct TeleprompterTracker {
 
     @discardableResult
     private mutating func syncDisplayIndices(document: ScriptDocument) -> Bool {
-        let mapped = document.sentenceAndReadCount(at: Int(displayPosition))
+        let mapped = document.sentenceAndReadCount(atDisplayPosition: displayPosition)
         let changed = (mapped.sentenceIndex != currentSentenceIndex)
             || (mapped.readOriginalCharCount != currentCharIndex)
         currentSentenceIndex = mapped.sentenceIndex
