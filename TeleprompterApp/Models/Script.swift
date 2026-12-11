@@ -8,14 +8,29 @@ struct Script: Identifiable, Codable, Equatable {
     var text: String
     var updatedAt: Date = Date()
 
-    /// 把正文按句切分，供跟读定位和高亮使用
+    /// 把正文按句切分，供跟读定位和高亮使用；超长无句号段落按逗号拆分，防止单屏无法滚动
     var sentences: [String] {
-        // 按中文句号、问号、感叹号、换行切分，保留标点，空句去掉
         let separators = CharacterSet(charactersIn: "。！？!?\n")
-        return text
+        let raw = text
             .components(separatedBy: separators)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        var result: [String] = []
+        let subSeparators = CharacterSet(charactersIn: "，；,;")
+        for item in raw {
+            if item.count > 45 {
+                let parts = item
+                    .components(separatedBy: subSeparators)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if parts.count > 1 {
+                    result.append(contentsOf: parts)
+                    continue
+                }
+            }
+            result.append(item)
+        }
+        return result
     }
 
     var estimatedSeconds: Int {
