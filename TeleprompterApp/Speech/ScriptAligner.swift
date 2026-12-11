@@ -64,14 +64,44 @@ struct ScriptDocument {
     }
 
     func sentenceAndReadCount(at globalPosition: Int) -> (sentenceIndex: Int, readOriginalCharCount: Int) {
+        sentenceAndReadCount(atDisplayPosition: Double(globalPosition))
+    }
+
+    /// 按显示位置（浮点）计算当前句号与本句已读原字符数。
+    /// 严格按句推进：停在句末边界（clamped == sentence.endOffset）时仍留在本句末尾，
+    /// 绝不提前切到下一句或提前亮下一句首字；只有进入下一句（> sentence.endOffset）才切换。
+    func sentenceAndReadCount(atDisplayPosition displayPosition: Double) -> (sentenceIndex: Int, readOriginalCharCount: Int) {
         guard !sentences.isEmpty else { return (0, 0) }
-        let clamped = max(0, min(globalPosition, globalChars.count))
+        let clamped = max(0.0, min(displayPosition, Double(globalChars.count)))
+        let intPos = Int(clamped)
+
         for (i, sentence) in sentences.enumerated() {
-            if clamped < sentence.endOffset || i == sentences.count - 1 {
-                return (i, sentence.originalCharCount(forGlobalPosition: clamped))
+            let isLast = (i == sentences.count - 1)
+            if isLast {
+                return (i, sentence.originalCharCount(forGlobalPosition: intPos))
+            }
+            guard !sentence.chars.isEmpty else { continue }
+            if clamped < Double(sentence.endOffset) {
+                return (i, sentence.originalCharCount(forGlobalPosition: intPos))
+            }
+            if clamped == Double(sentence.endOffset) {
+                return (i, sentence.text.count)
             }
         }
         return (0, 0)
+    }
+
+    func sentenceIndex(atDisplayPosition displayPosition: Double) -> Int {
+        guard !sentences.isEmpty else { return 0 }
+        let clamped = max(0.0, min(displayPosition, Double(globalChars.count)))
+        for (i, sentence) in sentences.enumerated() {
+            if i == sentences.count - 1 { return i }
+            guard !sentence.chars.isEmpty else { continue }
+            if clamped <= Double(sentence.endOffset) {
+                return i
+            }
+        }
+        return max(0, sentences.count - 1)
     }
 }
 
