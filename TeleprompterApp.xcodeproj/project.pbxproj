@@ -21,6 +21,7 @@
 		111111111111111111111107 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 111111111111111111111207; };
 		111111111111111111111108 /* EditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 111111111111111111111208; };
 		111111111111111111111109 /* RecorderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 111111111111111111111209; };
+		111111111111111111111120 /* TeleprompterTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 111111111111111111111222; };
 		111111111111111111111110 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 111111111111111111111210; };
 		111111111111111111111111 /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 111111111111111111111211; };
 		111111111111111111111112 /* Speech.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 111111111111111111111212; };
@@ -43,6 +44,7 @@
 		111111111111111111111207 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		111111111111111111111208 /* EditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorView.swift; sourceTree = "<group>"; };
 		111111111111111111111209 /* RecorderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecorderView.swift; sourceTree = "<group>"; };
+		111111111111111111111222 /* TeleprompterTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeleprompterTheme.swift; sourceTree = "<group>"; };
 		111111111111111111111210 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		111111111111111111111211 /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
 		111111111111111111111212 /* Speech.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Speech.framework; path = System/Library/Frameworks/Speech.framework; sourceTree = SDKROOT; };
@@ -101,6 +103,7 @@
 		111111111111111111111404 /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				111111111111111111111222 /* TeleprompterTheme.swift */,
 				111111111111111111111207 /* ContentView.swift */,
 				111111111111111111111208 /* EditorView.swift */,
 				111111111111111111111209 /* RecorderView.swift */,
@@ -222,6 +225,7 @@
 				111111111111111111111107 /* ContentView.swift in Sources */,
 				111111111111111111111108 /* EditorView.swift in Sources */,
 				111111111111111111111109 /* RecorderView.swift in Sources */,
+				111111111111111111111120 /* TeleprompterTheme.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
