@@ -18,7 +18,7 @@ final class SpeechDiagnostics: ObservableObject {
     @Published var secondsSinceNewText: Double = 0
     @Published var restartCount: Int = 0
     @Published var lastStopReason: String = ""
-    @Published var estimatedCharsPerSecond: Double = 3.5
+    @Published var estimatedCharsPerSecond: Double = 3.0
     @Published var diagnosticLine: String = ""
 }
 
@@ -28,7 +28,7 @@ final class SpeechFollowManager: ObservableObject {
     @Published var isListening: Bool = false
     @Published var followState: String = "未开始"
     @Published var statusMessage: String = ""
-    @Published var measuredWordsPerMinute: Double = 210
+    @Published var measuredWordsPerMinute: Double = 180
 
     let diagnostics = SpeechDiagnostics()
 
@@ -43,6 +43,7 @@ final class SpeechFollowManager: ObservableObject {
     private var tracker = TeleprompterTracker()
 
     private var followingActive = false
+    private var isUserPaused = false
     private var displayTimer: Timer?
     private var watchdogTimer: Timer?
     private var restartWorkItem: DispatchWorkItem?
@@ -90,14 +91,15 @@ final class SpeechFollowManager: ObservableObject {
 
     // MARK: - 外部控制接口
 
-    func startFollowing(sentences: [String]) {
+    func startFollowing(sentences: [String], initialPosition: Int = 0) {
         rawSentences = sentences
         document = ScriptDocument(sentences: sentences)
         rateEstimator.reset()
-        tracker.reset(to: 0, document: document)
+        tracker.reset(to: initialPosition, document: document)
         syncPublishedIndices()
 
         followingActive = true
+        isUserPaused = false
         followStartTime = Date()
         lastConfirmedProgressTime = Date()
         stuckResyncCandidate = nil
@@ -123,6 +125,7 @@ final class SpeechFollowManager: ObservableObject {
 
     func stopFollowing() {
         followingActive = false
+        isUserPaused = false
         displayTimer?.invalidate()
         displayTimer = nil
         watchdogTimer?.invalidate()
@@ -130,7 +133,7 @@ final class SpeechFollowManager: ObservableObject {
         restartWorkItem?.cancel()
         restartWorkItem = nil
         recognitionManager.stop()
-        measuredWordsPerMinute = min(330.0, max(108.0, rateEstimator.rate * 60.0))
+        measuredWordsPerMinute = min(270.0, max(90.0, rateEstimator.rate * 60.0))
     }
 
     func resetToStart() {
@@ -144,12 +147,25 @@ final class SpeechFollowManager: ObservableObject {
     }
 
     func retryFollowing() {
-        let savedPos = tracker.confirmedPosition
+        let savedPos = max(tracker.alignedPosition, Int(tracker.displayPosition))
         diagnostics.lastStopReason = ""
         followState = "手动重试中…"
-        startFollowing(sentences: rawSentences)
-        tracker.reset(to: savedPos, document: document)
-        syncPublishedIndices()
+        startFollowing(sentences: rawSentences, initialPosition: savedPos)
+    }
+
+    func setUserPaused(_ paused: Bool) {
+        guard isUserPaused != paused else { return }
+        isUserPaused = paused
+        if paused {
+            followState = "已暂停"
+        } else if followingActive {
+            followState = isListening ? "在听" : followState
+            lastConfirmedProgressTime = Date()
+            tracker.noteRecognitionActivity()
+            if Date().timeIntervalSince(recognitionManager.taskStartTime) >= 40.0 {
+                scheduleRestart(delay: 0.05, isError: false, reason: "恢复后平滑轮换")
+            }
+        }
     }
 
     func setCountdownPaused(_ paused: Bool) {
@@ -175,8 +191,9 @@ final class SpeechFollowManager: ObservableObject {
     private func handleRecognitionPayload(_ payload: SpeechRecognitionManager.ResultPayload) {
         guard followingActive else { return }
 
-        if payload.isNewText {
+        if payload.isNewText, !isUserPaused {
             consecutiveFailedRestarts = 0
+            tracker.noteRecognitionActivity()
             diagnostics.recognizedTail = String(payload.fullText.suffix(24))
             alignAndAdvance(normalizedRecent: payload.recentNormalizedText, audioTime: payload.audioTime)
         }
@@ -189,7 +206,7 @@ final class SpeechFollowManager: ObservableObject {
     }
 
     private func alignAndAdvance(normalizedRecent: [Character], audioTime: Double) {
-        let confirmed = tracker.confirmedPosition
+        let confirmed = tracker.alignedPosition
         guard confirmed < document.globalChars.count else { return }
 
         // 识别尾部取最近 36 字；刚重启且新任务不足 8 字时拼接上一段保存的尾部兜底，不中断对齐
@@ -246,9 +263,9 @@ final class SpeechFollowManager: ObservableObject {
             lastConfirmedProgressTime = Date()
             stuckResyncCandidate = nil
             diagnostics.lastStopReason = ""
-            rateEstimator.add(audioTime: audioTime, position: Double(tracker.confirmedPosition))
+            rateEstimator.add(audioTime: audioTime, position: Double(tracker.alignedPosition))
             diagnostics.estimatedCharsPerSecond = rateEstimator.rate
-            measuredWordsPerMinute = min(330.0, max(108.0, rateEstimator.rate * 60.0))
+            measuredWordsPerMinute = min(270.0, max(90.0, rateEstimator.rate * 60.0))
             lastMatchStart = acceptedMatch.start
             lastMatchLength = acceptedMatch.matchedLength
             lastMatchConfidence = acceptedMatch.confidence
@@ -271,7 +288,7 @@ final class SpeechFollowManager: ObservableObject {
         guard tail.count >= 10,
               now.timeIntervalSince(lastConfirmedProgressTime) > 6.0 else { return }
 
-        let confirmed = tracker.confirmedPosition
+        let confirmed = tracker.alignedPosition
         guard let wideMatch = ScriptAligner.align(
             recognizedTail: tail,
             globalChars: document.globalChars,
@@ -288,7 +305,8 @@ final class SpeechFollowManager: ObservableObject {
            wideMatch.end > candidate.position,
            now.timeIntervalSince(candidate.seenAt) >= 0.8 {
             tracker.forceResync(to: wideMatch.position, document: document, now: now)
-            rateEstimator.add(audioTime: audioTime, position: Double(tracker.confirmedPosition))
+            rateEstimator.add(audioTime: audioTime, position: Double(tracker.alignedPosition))
+            syncPublishedIndices()
             lastConfirmedProgressTime = now
             stuckResyncCandidate = nil
             diagnostics.lastStopReason = "已跨段重同步"
@@ -304,14 +322,16 @@ final class SpeechFollowManager: ObservableObject {
         displayTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             guard let self, self.followingActive, self.isListening else { return }
             let now = Date()
-            let changed = self.tracker.stepDisplay(
-                estimatedRate: self.rateEstimator.rate,
-                document: self.document,
-                dt: 0.05,
-                now: now
-            )
-            if changed {
-                self.syncPublishedIndices()
+            if !self.isUserPaused {
+                let changed = self.tracker.stepDisplay(
+                    estimatedRate: self.rateEstimator.rate,
+                    document: self.document,
+                    dt: 0.05,
+                    now: now
+                )
+                if changed {
+                    self.syncPublishedIndices()
+                }
             }
             // 诊断计时每秒只刷新 2 次，绝不每帧触发布局重排
             if now.timeIntervalSince(self.lastDiagnosticsFlush) >= 0.5 {
@@ -335,7 +355,7 @@ final class SpeechFollowManager: ObservableObject {
     private func startWatchdogTimer() {
         watchdogTimer?.invalidate()
         watchdogTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            guard let self, self.followingActive, self.isListening else { return }
+            guard let self, self.followingActive, self.isListening, !self.isUserPaused else { return }
             let now = Date()
 
             // 1) 接近 Apple 识别任务 1 分钟硬上限前，45 秒主动平滑轮换（不掉音频、不重置语速）
@@ -386,7 +406,7 @@ final class SpeechFollowManager: ObservableObject {
     }
 
     private func upcomingContextualStrings() -> [String] {
-        let idx = document.sentenceIndex(at: tracker.confirmedPosition)
+        let idx = document.sentenceIndex(at: tracker.alignedPosition)
         return Array(rawSentences.dropFirst(idx).prefix(12))
     }
 
@@ -396,7 +416,7 @@ final class SpeechFollowManager: ObservableObject {
             ? " 重启\(diagnostics.restartCount)次(\(lastRestartReason))"
             : ""
         diagnostics.diagnosticLine = String(
-            format: "%.1fs g%d %@ 音频%.1fs %@ 尾%d @%d+%d %.2f 确%d/追%.1f %.1f字/秒%@",
+            format: "%.1fs g%d %@ 音频%.1fs %@ 尾%d @%d+%d %.2f 确%d/滴%.1f/显%.1f 队%d %.1f字/秒%@",
             elapsed,
             payload.generation,
             payload.sourceName,
@@ -406,8 +426,10 @@ final class SpeechFollowManager: ObservableObject {
             lastMatchStart,
             lastMatchLength,
             lastMatchConfidence,
-            tracker.confirmedPosition,
+            tracker.alignedPosition,
+            tracker.drippedPosition,
             tracker.displayPosition,
+            tracker.pendingDripCount,
             rateEstimator.rate,
             restartInfo
         )
