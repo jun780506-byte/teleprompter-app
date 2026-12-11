@@ -1,6 +1,85 @@
 # 改动说明与验收核对（CHANGES.md）
 
-本次改动围绕“智能跟读核心重写（对标芦笋提词器：平滑逐字、不跳不卡、快慢跟人、长文稿不衰减）”与 5 条验收标准展开，不改 Bundle ID（`com.liu.teleprompter`）、不引入任何第三方 SDK 或联网依赖。
+## Run 56：跟读“说一句跟一句、说一字到一字”防超前改造 + 暖光摄影棚全新改版
+
+本次围绕 Run 56 两条目标实施，不改 Bundle ID（`com.liu.teleprompter`）、不引入第三方 SDK 或新权限，未触碰 `CameraManager.swift`、`BeautyFilter.swift`、`BeautyPreviewView.swift`、`Info.plist` 与 `.github/workflows/build-ipa.yml`。
+
+---
+
+### 一、Run 56 改动文件与内容摘要
+
+1. `TeleprompterApp/Speech/TeleprompterTracker.swift`（250 行）
+   - 分离 `alignedPosition`（对齐器前沿位置）与 `drippedPosition`（确认队列逐字释放给显示的位置）（L26-L30）。
+   - 新增确认队列 `confirmedQueue: [ConfirmedSpan]`（L14-L18、L37、L162-L167）：对齐接受到的新确认 span 先入队，在 20Hz `stepDisplay`（L188-L239）中按 `min(4.0, max(1.5, estimatedRate))` 逐字释放给 `drippedPosition`，单帧步长封顶 `0.3` 字（L20-L21、L196-L197）。
+   - 删除原 `diff > 25 -> 9.0 字/秒`、`diff > 12 -> 7.0 字/秒` 的加速追赶逻辑；`displayPosition` 严格只跟随 `drippedPosition`（L231-L236），队列空且无新识别时立即原地停住，不靠预测往前跑。
+   - 收紧短时微预测 `predictedPosition`：上限由 3.5 字 / 0.75 秒压低为 `2.0` 字 / `0.5` 秒（L22-L23），且限制在当前句 `endOffset` 内；超过 0.5 秒无新确认或无新识别立即归零到 `drippedPosition`（L214-L227）。
+   - 保留防死锁两步确认重同步 `evaluateAlignment`（L82-L148）与宽窗口 `forceResync`（L150-L160），并在非连续远跳确认后通过 `resyncAndEnqueue` 跳过空白区再逐字释放末尾段（L169-L183）。
+
+2. `TeleprompterApp/Speech/SpeechRateEstimator.swift`（77 行）
+   - 语速夹取范围由 `1.8 ~ 5.5 字/秒`（108 ~ 330 字/分）调整为 `1.5 ~ 4.5 字/秒`（90 ~ 270 字/分）（L21-L22）。
+   - 默认初始语速由 `3.5 字/秒`（210 字/分）调整为 `3.0 字/秒`（180 字/分）（L19、L26），过滤瞬时 `> 5.5 字/秒` 滞后脉冲异常值（L54-L69）。
+
+3. `TeleprompterApp/Speech/ScriptAligner.swift`（291 行）
+   - 新增浮点显示位置映射 `sentenceAndReadCount(atDisplayPosition:)`（L73-L92）与 `sentenceIndex(atDisplayPosition:)`（L94-L104）：当显示停在句末边界（`clamped == sentence.endOffset`）时留在本句末尾、绝不提前切换或提前亮下一句首字，必须有进入下一句的已确认对齐并经确认队列释放跨过边界后才推进到下一句。
+   - 保留 `allowShortImmediatePrefix`（L227-L235，对上 2 个字且零错字、高置信度 >= 0.90 紧贴起步）、拼音同音字容错及数字转口语。
+
+4. `TeleprompterApp/Speech/SpeechFollowManager.swift`（437 行）
+   - 对齐窗口锚点、语速采样位置、`upcomingContextualStrings()` 与 `retryFollowing()` 恢复点均改用 `tracker.alignedPosition`（L150、L209、L266、L291、L308、L409），确保滞后大段入队期间后续识别仍在正确位置续接。
+   - 新文本回调触发 `tracker.noteRecognitionActivity()`（L193）；`measuredWordsPerMinute` 初始为 `180`、夹取为 `90 ~ 270`（L31、L136、L268）。
+   - 新增 `setUserPaused(_:)`（L156-L169），暂停时冻结显示推进与识别推进，恢复后继续无缝跟读。
+   - 诊断行 `updateDiagnosticsLine`（L413-L435）保留全量字段并细化为 `确%d/滴%.1f/显%.1f 队%d`，一眼可核对逐字释放状态。
+
+5. `TeleprompterApp/Views/TeleprompterTheme.swift`（新增，64 行）与 `TeleprompterApp/Assets.xcassets/AccentColor.colorset/Contents.json`
+   - 建立全新「暖光摄影棚（Warm Obsidian Studio）」设计系统：深暖曜石炭底色（`#121217`）、磨砂石板灰卡片（`#1E1E26`）与细描边，全新强调色改为**珊瑚朱红**（`0.96, 0.35, 0.25`），彻底替换旧版黑底 + 薄荷绿 + 白色圆角按钮，且全工程不使用黄色。
+
+6. `TeleprompterApp/Views/ContentView.swift`（279 行）
+   - 全新改版为暗色摄影棚稿件库：顶部暖光晕染与 `TELEPROMPTER STUDIO` 标题栏、概览卡片、编号徽章卡片列表（直接点击开录、支持卡片内编辑/删除按钮与长按菜单、空状态引导）。
+
+7. `TeleprompterApp/Views/EditorView.swift`（176 行）
+   - 全新改版为暗色创作台：胶囊顶栏（取消/保存）、独立标题与正文卡片、清空按钮、底部实时字数/句数/时长统计栏（按 180 字/分估算）。
+
+8. `TeleprompterApp/Views/RecorderView.swift`（890 行）
+   - 全新改版为全屏竖屏摄影棚提词台：保留全屏 9:16 美颜预览、自定义浮动顶栏（返回、标题、跟读/匀速状态、句数、录制指示、一键切摄、清晰度菜单）、暗色磨砂诊断栏（含重试按钮）、圆角提词浮层（不透明度 0%~100% 可调，纯白字不变色 + 珊瑚朱红淡/深底块逐字高亮 + 当前句左侧指示条）、珊瑚进度条与摄影棚控制坞（暂停/继续、回开头、美颜、设置、快门式开始/停止录像按钮）、磨砂暗色美颜面板与设置面板（全部开关与滑块完整保留）、同心圆环 3-2-1 倒计时与保存成功提示。
+   - 匀速回落速度范围同步调整为 `90 ~ 270 字/分`（L715）；暂停按钮联动调用 `follow.setUserPaused(isPaused)`（L348）。
+
+9. `TeleprompterApp.xcodeproj/project.pbxproj`
+   - 将新增的 `TeleprompterTheme.swift` 注册入 `PBXBuildFile`、`PBXFileReference`、`Views` `PBXGroup` 与 `PBXSourcesBuildPhase`，`PRODUCT_BUNDLE_IDENTIFIER = com.liu.teleprompter` 与 `IPHONEOS_DEPLOYMENT_TARGET = 17.0` 保持不变。
+
+---
+
+### 二、两条核心目标对照核对
+
+1. **跟读“说一句跟一句、说一个字到一个字”**
+   - 仅由已确认驱动：`TeleprompterTracker.stepDisplay`（L231-L236）目标固定为 `drippedPosition`，不跟随预测位置前跑。
+   - 预测双限与归零：`maxLookaheadChars = 2.0`、`maxLookaheadSeconds = 0.5`（L22-L23），超时或无新识别立即归零，且受当前句 `endOffset` 约束（L214-L227）。
+   - 无新识别即停：队列空且无新确认时 `diff <= 0.001`，`displayPosition` 原地停住，不外推滚动。
+   - 确认队列逐字滴出：`confirmedQueue` 排队 + `hardMaxDripRate = 4.0` 字/秒（240 字/分）+ `maxSingleFrameStep = 0.3` 字/帧（20Hz 下）（L20-L21、L196-L211）。
+   - 语速压低：`SpeechRateEstimator` 夹在 `1.5 ~ 4.5` 字/秒（90 ~ 270 字/分），已移除 9.0 / 7.0 字/秒加速追赶。
+   - 按句推进：`ScriptDocument.sentenceAndReadCount(atDisplayPosition:)`（`ScriptAligner.swift` L73-L92）在句末边界停在本句，绝不提前亮下一句。
+   - 诊断栏保留：`SpeechDiagnosticsBar`（`RecorderView.swift` L735-L798）与 `SpeechFollowManager.updateDiagnosticsLine`（L413-L435）完整保留全部状态与重试按钮。
+
+2. **界面全新改版（暖光摄影棚风格）**
+   - 首页（`ContentView.swift`）、编辑页（`EditorView.swift`）、录制页（`RecorderView.swift`）、诊断栏、高亮样式均已统一为深暖曜石炭 + 珊瑚朱红视觉体系，与旧版黑底薄荷绿白按钮完全区隔。
+   - 红线全部守住：提词字纯白、高亮不用黄色也不用薄荷绿；提词仍在 SwiftUI 浮层不进录像；`CameraManager.portraitFrame` 9:16 全屏、美颜默认 40% 与磨皮上限 0.55、1080p 10Mbps / 4K 20Mbps 码率、镜像所见即所得均未破坏。
+
+---
+
+### 三、Run 56 验证边界说明（如实汇报）
+
+- **仅通过静态检查的项目（本机为 Windows，无 macOS / Xcode）**：
+  - 全工程 15 个 `.swift` 文件均已在 `project.pbxproj` 正确注册，且通过 Python 脚本校验括号/大括号/方括号配对、无残留 `.yellow` 或旧薄荷绿硬编码色值。
+  - `Info.plist` Bundle ID（`com.liu.teleprompter`）与 4 项权限键完整，`AccentColor.colorset/Contents.json` 为合法 JSON。
+  - **未在本机运行 `xcodebuild` 编译，未生成真机安装包**。
+- **必须在 iPhone 真机验证的项目（没经过用户真机测试就不算修好）**：
+  1. Xcode 16 / GitHub Actions 云端编译 `TeleprompterApp.xcodeproj` 一次通过。
+  2. **真机跟读实测（必测生死线）**：慢速一字一字念是否一字一字亮；停顿 3~5 秒是否立即停住不动、不提前亮下一句；识别滞后 3~4 秒一次返回大段文本时是否以 <= 4.0 字/秒逐字释放、不跳跃不冲段；45 秒轮换前后是否稳态无衰减。
+  3. **真机界面与录像实测**：新版暖光摄影棚 UI 在真机各尺寸屏幕上的排布与面板操作流畅度，以及全屏 9:16、美颜 40%、镜像、1080p/4K 成片无提词残留验证。
+
+---
+
+# 历史版本记录：Run 55（保留）
+
+本节保留 Run 55 改动说明与验收核对，围绕“智能跟读核心重写（对标芦笋提词器：平滑逐字、不跳不卡、快慢跟人、长文稿不衰减）”与 5 条验收标准展开，不改 Bundle ID（`com.liu.teleprompter`）、不引入任何第三方 SDK 或联网依赖。
 
 ---
 
