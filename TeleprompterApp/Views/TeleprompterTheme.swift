@@ -1,16 +1,19 @@
 import SwiftUI
 
-// MARK: - 鏆栧厜鎽勫奖妫氳瑙夌郴缁燂紙Run 56 鍏ㄦ柊璁捐璇█锛?//
-// 閰嶈壊鍘熷垯锛?// - 涓昏儗鏅細娣辨殩鏇滅煶鐐紙#121217锛? 椤堕儴鐝婄憵鏆栧厜鏅?// - 鍗＄墖灞傦細纾ㄧ爞鐭虫澘鐏帮紙#1D1D24锛? 鏋佺粏鏆栫櫧鎻忚竟
-// - 寮鸿皟鑹诧細鐝婄憵鏈辩孩锛?F55940锛夆€斺€旀浛浠ｆ棫鐗堣杽鑽风豢锛屼笖缁濅笉浣跨敤榛勮壊
-// - 鎻愯瘝鏂囨湰锛氭案杩滅函鐧斤紙#FFFFFF锛夛紝楂樹寒浠呮敼鍙樻枃瀛楀簳鍧楋紙宸茶娣＄強鐟氥€佸綋鍓嶅瓧娣辩強鐟氾級
+// MARK: - 暖光摄影棚视觉系统（Run 56 全新设计语言）
+//
+// 配色原则：
+// - 主背景：深暖曜石炭（#121217）+ 顶部珊瑚暖光晕
+// - 卡片层：磨砂石板灰（#1D1D24）+ 极细暖白描边
+// - 强调色：珊瑚朱红（#F55940）——替代旧版薄荷绿，且绝不使用黄色
+// - 提词文本：永远纯白（#FFFFFF），高亮仅改变文字底块（已读淡珊瑚、当前字深珊瑚）
 
 enum StudioTheme {
     static let canvas = Color(red: 0.07, green: 0.07, blue: 0.09)
     static let card = Color(red: 0.12, green: 0.12, blue: 0.15)
     static let cardElevated = Color(red: 0.17, green: 0.17, blue: 0.21)
 
-    /// 鍏?App 鏂板己璋冭壊锛氱強鐟氭湵绾紙闈炴棫钖勮嵎缁匡紝闈為粍鑹诧級
+    /// 全 App 新强调色：珊瑚朱红（非旧薄荷绿，非黄色）
     static let coral = Color(red: 0.96, green: 0.35, blue: 0.25)
     static let coralDeep = Color(red: 0.82, green: 0.22, blue: 0.18)
     static let crimson = Color(red: 0.92, green: 0.18, blue: 0.26)
@@ -32,7 +35,8 @@ enum StudioTheme {
     )
 }
 
-/// 缁熶竴鐨勬憚褰辨纾ㄧ爞/鏆楄壊鍗＄墖瀹瑰櫒淇グ鍣?struct StudioPanelModifier: ViewModifier {
+/// 统一的摄影棚磨砂/暗色卡片容器修饰器
+struct StudioPanelModifier: ViewModifier {
     var cornerRadius: CGFloat = 20
 
     func body(content: Content) -> some View {
