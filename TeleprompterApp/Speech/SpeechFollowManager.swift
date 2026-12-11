@@ -259,10 +259,13 @@ final class SpeechFollowManager: ObservableObject {
         )
 
         switch decision {
-        case .accepted(let acceptedMatch, _):
+        case .accepted(let acceptedMatch, _, let isSnapped):
             lastConfirmedProgressTime = Date()
             stuckResyncCandidate = nil
             diagnostics.lastStopReason = ""
+            if isSnapped {
+                syncPublishedIndices()
+            }
             rateEstimator.add(audioTime: audioTime, position: Double(tracker.alignedPosition))
             diagnostics.estimatedCharsPerSecond = rateEstimator.rate
             measuredWordsPerMinute = min(270.0, max(90.0, rateEstimator.rate * 60.0))
@@ -412,11 +415,12 @@ final class SpeechFollowManager: ObservableObject {
 
     private func updateDiagnosticsLine(payload: SpeechRecognitionManager.ResultPayload) {
         let elapsed = Date().timeIntervalSince(followStartTime)
+        let modeTag = tracker.isRecentSnap() ? "瞬" : "滴"
         let restartInfo = diagnostics.restartCount > 0
             ? " 重启\(diagnostics.restartCount)次(\(lastRestartReason))"
             : ""
         diagnostics.diagnosticLine = String(
-            format: "%.1fs g%d %@ 音频%.1fs %@ 尾%d @%d+%d %.2f 确%d/滴%.1f/显%.1f 队%d %.1f字/秒%@",
+            format: "%.1fs g%d %@ 音频%.1fs %@ 尾%d @%d+%d %.2f %@ 确%d/滴%.1f/显%.1f 队%d %.1f字/秒%@",
             elapsed,
             payload.generation,
             payload.sourceName,
@@ -426,6 +430,7 @@ final class SpeechFollowManager: ObservableObject {
             lastMatchStart,
             lastMatchLength,
             lastMatchConfidence,
+            modeTag,
             tracker.alignedPosition,
             tracker.drippedPosition,
             tracker.displayPosition,
