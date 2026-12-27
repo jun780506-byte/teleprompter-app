@@ -2,7 +2,7 @@
 <Scheme LastUpgradeVersion="1500" version="1.7">
   <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES">
     <BuildActionEntries><BuildActionEntry buildForTesting="YES" buildForRunning="YES" buildForProfiling="YES" buildForArchiving="YES" buildForAnalyzing="YES">
-      <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="42AEFBAE01D2DFD981F7DA7D" BuildableName="提词器.app" BlueprintName="BeautyCamera" ReferencedContainer="container:BeautyCamera.xcodeproj"/>
+      <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="42AEFBAE01D2DFD981F7DA7D" BuildableName="提词器.app" BlueprintName="BeautyCamera" ReferencedContainer="container:TeleprompterApp.xcodeproj"/>
     </BuildActionEntry></BuildActionEntries>
   </BuildAction>
   <ArchiveAction buildConfiguration="Release" revealArchiveInOrganizer="YES"/>
