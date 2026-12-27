@@ -52,7 +52,7 @@ final class CameraManager: NSObject, ObservableObject {
         videoInput = input
         if let mic = AVCaptureDevice.default(for: .audio),
            let micIn = try? AVCaptureDeviceInput(device: mic),
-           session.inputs.contains(where: { $0.device.hasMediaType(.audio) }) == false,
+           session.inputs.contains(where: { ($0 as? AVCaptureDeviceInput)?.device.hasMediaType(.audio) == true }) == false,
            session.canAddInput(micIn) { session.addInput(micIn) }
     }
 
