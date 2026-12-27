@@ -9,8 +9,8 @@ import UIKit
 // 只用 CoreGraphics / CoreText，不依赖 UIKit 的视图层级，因此 App 退到后台也能照常渲染。
 
 struct PiPDisplayConfig: Equatable {
-    /// 字号（720p 像素），72 ~ 168
-    var fontSize: Double = 104
+    /// 字号（720p 像素），44 ~ 120，默认 68（每行约17字）
+    var fontSize: Double = 68
     /// 行距（倍数字号），0 ~ 1.2
     var lineSpacing: Double = 0.4
     /// 边距，0 ~ 1（映射到 24 ~ 160 像素）
@@ -66,7 +66,7 @@ enum PiPTextViewRenderer {
         context.textMatrix = .identity
 
         let margin = 24 + 136 * CGFloat(min(1, max(0, config.margin)))
-        let fontSize = CGFloat(min(168, max(56, config.fontSize)))
+        let fontSize = CGFloat(min(120, max(40, config.fontSize)))
 
         // 顶部状态小字：在镜像变换之前画，保证永远正向可读
         if !state.badge.isEmpty {
@@ -223,7 +223,7 @@ enum PiPTextViewRenderer {
         let style = NSMutableParagraphStyle()
         style.alignment = .left
         style.lineSpacing = fontSize * CGFloat(min(1.2, max(0, config.lineSpacing)))
-        style.paragraphSpacing = fontSize * 0.55
+        style.paragraphSpacing = fontSize * 0.35
         style.lineBreakMode = .byWordWrapping
         return NSAttributedString(string: text, attributes: [
             NSAttributedString.Key(kCTFontAttributeName as String): font,

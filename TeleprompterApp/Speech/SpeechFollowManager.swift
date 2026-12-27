@@ -368,11 +368,18 @@ final class SpeechFollowManager: ObservableObject {
     // MARK: - 音频线路变化恢复（外部麦克风断开 / 蓝牙切换，由 AudioSessionController 主线程回调）
 
     /// 线路变化后重建 AVAudioEngine 回落引擎并轮换识别任务（保留当前位置与语速，不回到开头）。
+    private var lastRouteChangeAt = Date.distantPast
+
     func handleAudioRouteChange() {
         guard followingActive else { return }
+        // 防抖 + 不计入连续失败：线路变化恢复不是识别失败，
+        // 否则几次线路抖动就会把跟读打停（真机实测）。
+        let now = Date()
+        guard now.timeIntervalSince(lastRouteChangeAt) > 3 else { return }
+        lastRouteChangeAt = now
         recognitionManager.rebuildAudioEngine()
         diagnostics.lastStopReason = "音频线路变化，已重建识别"
-        scheduleRestart(delay: 0.2, isError: true, reason: "音频线路变化恢复")
+        scheduleRestart(delay: 0.2, isError: false, reason: "音频线路变化恢复")
     }
 
     // MARK: - 看门狗与平滑任务轮换

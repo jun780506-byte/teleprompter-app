@@ -349,7 +349,7 @@ final class SpeechRecognitionManager {
         guard format.sampleRate > 0, format.channelCount > 0 else { return }
 
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
             guard let self else { return }
             let duration = Double(buffer.frameLength) / max(1.0, buffer.format.sampleRate)
             self.requestLock.lock()

@@ -75,7 +75,7 @@ struct SettingsView: View {
                 }
 
                 section("悬浮提词（画中画）") {
-                    StudioSliderRow(title: "悬浮窗字号", valueText: "\(Int(settings.pipFontSize))", value: $settings.pipFontSize, range: 72...168)
+                    StudioSliderRow(title: "悬浮窗字号", valueText: "\(Int(settings.pipFontSize))", value: $settings.pipFontSize, range: 44...120)
                     StudioSliderRow(title: "悬浮窗背景不透明度", valueText: "\(Int(settings.pipBackgroundOpacity * 100))%", value: $settings.pipBackgroundOpacity, range: 0.05...1, step: 0.05)
                     StudioSliderRow(title: "悬浮窗行距", valueText: "\(Int(settings.pipLineSpacing * 100))%", value: $settings.pipLineSpacing, range: 0...1.2, step: 0.05)
                     StudioSliderRow(title: "悬浮窗边距", valueText: "\(Int(settings.pipMargin * 100))%", value: $settings.pipMargin, range: 0...1, step: 0.05)

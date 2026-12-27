@@ -31,11 +31,16 @@ final class AudioSessionController {
     func activateForSpeech() -> String? {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(
-                .playAndRecord,
-                mode: .voiceChat,
-                options: [.defaultToSpeaker, .allowBluetooth]
-            )
+            // 幂等：已经是目标类别时不要重复 setCategory——重复设置会广播
+            // categoryChange 线路变化通知，若回调里再激活就形成死循环，
+            // 识别任务被反复重建、跟读永远起不来（真机实测 bug）。
+            if session.category != .playAndRecord || session.mode != .voiceChat {
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .voiceChat,
+                    options: [.defaultToSpeaker, .allowBluetooth]
+                )
+            }
             try session.setActive(true)
             lastRouteDescription = session.currentRoute.inputs.first?.portName ?? "内置麦克风"
             return nil
@@ -114,10 +119,10 @@ final class AudioSessionController {
                 reasonText = "外部麦克风已断开"
             case .newDeviceAvailable:
                 reasonText = "已连接新的麦克风"
-            case .categoryChange:
-                reasonText = "音频类别变化"
             default:
-                reasonText = "音频线路变化"
+                // categoryChange 等多半是自己 setCategory 触发的，
+                // 不是真线路变化，绝不能据此重建识别（会自触发死循环）。
+                return
             }
         }
         lastRouteDescription = inputName

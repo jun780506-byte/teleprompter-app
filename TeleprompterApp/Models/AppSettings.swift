@@ -64,7 +64,7 @@ final class AppSettings: ObservableObject {
     @Published var uniformCharsPerMinute: Double = 180 { didSet { save() } }
 
     // 悬浮窗（画中画）
-    @Published var pipFontSize: Double = 104 { didSet { save() } }
+    @Published var pipFontSize: Double = 68 { didSet { save() } }
     @Published var pipBackgroundOpacity: Double = 0.72 { didSet { save() } }
     @Published var pipLineSpacing: Double = 0.4 { didSet { save() } }
     @Published var pipMargin: Double = 0.3 { didSet { save() } }
@@ -101,7 +101,7 @@ final class AppSettings: ObservableObject {
         var followModeDefault: Bool = true
         var followSensitivity: Double = 1.0
         var uniformCharsPerMinute: Double = 180
-        var pipFontSize: Double = 104
+        var pipFontSize: Double = 68
         var pipBackgroundOpacity: Double = 0.72
         var pipLineSpacing: Double = 0.4
         var pipMargin: Double = 0.3
@@ -129,7 +129,7 @@ final class AppSettings: ObservableObject {
             followModeDefault = snapshot.followModeDefault
             followSensitivity = snapshot.followSensitivity
             uniformCharsPerMinute = snapshot.uniformCharsPerMinute
-            pipFontSize = snapshot.pipFontSize
+            pipFontSize = snapshot.pipFontSize >= 100 ? 68 : snapshot.pipFontSize // 旧默认104过大，迁移
             pipBackgroundOpacity = snapshot.pipBackgroundOpacity
             pipLineSpacing = snapshot.pipLineSpacing
             pipMargin = snapshot.pipMargin

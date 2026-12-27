@@ -524,13 +524,16 @@ final class PrompterEngine: ObservableObject {
         applyPauseState()
     }
 
+    private var lastRouteChangeHandledAt = Date.distantPast
+
     private func handleRouteChange(_ reason: String) {
         guard isRunning, audioSource == .microphone else { return }
         guard mode == .follow, !fallbackActive else { return }
-        if let error = AudioSessionController.shared.activateForSpeech() {
-            notice = error
-            return
-        }
+        // 防抖：3 秒内只处理一次；且这里绝不重新 activateForSpeech，
+        // 重新设置音频类别会再次广播线路变化，形成自触发死循环。
+        let now = Date()
+        guard now.timeIntervalSince(lastRouteChangeHandledAt) > 3 else { return }
+        lastRouteChangeHandledAt = now
         notice = "\(reason)，正在恢复跟读…"
         follow.handleAudioRouteChange()
     }
