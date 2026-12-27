@@ -62,13 +62,6 @@ struct ScriptActionSheet: View {
                         style: .secondary,
                         action: onRecorder
                     )
-                    StudioBigButton(
-                        title: "悬浮到原相机",
-                        systemImage: "pip.enter",
-                        subtitle: "原相机录制 · 无美颜",
-                        style: .tinted(StudioTheme.sky),
-                        action: onPiP
-                    )
                 }
 
                 HStack(spacing: 8) {

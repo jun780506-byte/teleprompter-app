@@ -34,10 +34,10 @@ final class AudioSessionController {
             // 幂等：已经是目标类别时不要重复 setCategory——重复设置会广播
             // categoryChange 线路变化通知，若回调里再激活就形成死循环，
             // 识别任务被反复重建、跟读永远起不来（真机实测 bug）。
-            if session.category != .playAndRecord || session.mode != .voiceChat {
+            if session.category != .playAndRecord || session.mode != .default {
                 try session.setCategory(
                     .playAndRecord,
-                    mode: .voiceChat,
+                    mode: .default,
                     options: [.defaultToSpeaker, .allowBluetooth]
                 )
             }

@@ -434,7 +434,7 @@ struct RecorderView: View {
 
             shutterButton
 
-            Text("点画面任意处对焦；横屏拍摄请用「悬浮到原相机」")
+            Text("点画面任意处对焦")
                 .font(.system(size: 10))
                 .foregroundStyle(StudioTheme.sand)
                 .frame(maxWidth: .infinity)
@@ -735,7 +735,7 @@ struct RecorderView: View {
                 )
             }
             StudioToggleRow(title: "显示跟读诊断信息", isOn: $settings.showDiagnostics)
-            Text("录制为竖屏 1080p / 4K，成片不含提词文字。横屏拍摄请返回首页选择「悬浮到原相机」。")
+            Text("录制为竖屏，成片不含提词文字。")
                 .font(.system(size: 11))
                 .foregroundStyle(StudioTheme.sand)
         }

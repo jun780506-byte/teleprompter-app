@@ -43,7 +43,7 @@ enum PromptTextColor: String, CaseIterable, Identifiable, Codable {
 
 final class AppSettings: ObservableObject {
     // 提词显示
-    @Published var fontSize: Double = 40 { didSet { save() } }
+    @Published var fontSize: Double = 34 { didSet { save() } }
     @Published var lineSpacing: Double = 0.4 { didSet { save() } }
     @Published var letterSpacing: Double = 0 { didSet { save() } }
     @Published var textColor: PromptTextColor = .white { didSet { save() } }
@@ -88,7 +88,7 @@ final class AppSettings: ObservableObject {
     }
 
     private struct Snapshot: Codable {
-        var fontSize: Double = 40
+        var fontSize: Double = 34
         var lineSpacing: Double = 0.4
         var letterSpacing: Double = 0
         var textColor: String = "white"
@@ -116,7 +116,7 @@ final class AppSettings: ObservableObject {
     private func load() {
         if let data = defaults.data(forKey: storageKey),
            let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) {
-            fontSize = snapshot.fontSize
+            fontSize = min(snapshot.fontSize, 38)
             lineSpacing = snapshot.lineSpacing
             letterSpacing = snapshot.letterSpacing
             textColor = PromptTextColor(rawValue: snapshot.textColor) ?? .white

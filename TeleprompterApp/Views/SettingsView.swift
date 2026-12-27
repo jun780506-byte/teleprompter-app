@@ -74,17 +74,6 @@ struct SettingsView: View {
                     StudioToggleRow(title: "显示跟读诊断信息", subtitle: "排查“为什么没跟上”时打开", isOn: $settings.showDiagnostics)
                 }
 
-                section("悬浮提词（画中画）") {
-                    StudioSliderRow(title: "悬浮窗字号", valueText: "\(Int(settings.pipFontSize))", value: $settings.pipFontSize, range: 44...120)
-                    StudioSliderRow(title: "悬浮窗背景不透明度", valueText: "\(Int(settings.pipBackgroundOpacity * 100))%", value: $settings.pipBackgroundOpacity, range: 0.05...1, step: 0.05)
-                    StudioSliderRow(title: "悬浮窗行距", valueText: "\(Int(settings.pipLineSpacing * 100))%", value: $settings.pipLineSpacing, range: 0...1.2, step: 0.05)
-                    StudioSliderRow(title: "悬浮窗边距", valueText: "\(Int(settings.pipMargin * 100))%", value: $settings.pipMargin, range: 0...1, step: 0.05)
-                    StudioToggleRow(title: "悬浮窗文字镜像", isOn: $settings.pipMirror)
-                    StudioBigButton(title: "悬浮到原相机 · 使用教程", systemImage: "book.fill", style: .tinted(StudioTheme.sky)) {
-                        withAnimation(.easeInOut(duration: 0.2)) { showingTutorial = true }
-                    }
-                }
-
                 section("拍摄（App 内录制）") {
                     StudioPickerRow(title: "默认清晰度", options: ["1080p", "4K"], label: { $0 }, selection: $settings.videoQualityRaw)
                     StudioPickerRow(title: "倒计时", options: [0, 3, 5, 10], label: { $0 == 0 ? "关" : "\($0) 秒" }, selection: $settings.countdownSeconds)

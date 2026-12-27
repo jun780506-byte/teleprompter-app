@@ -47,23 +47,11 @@ struct TeleprompterView: View {
                     .transition(.opacity)
             }
 
-            if showGuide {
-                PiPGuideOverlay {
-                    withAnimation(.easeOut(duration: 0.2)) { showGuide = false }
-                }
-                .transition(.opacity)
-                .zIndex(20)
-            }
         }
         .animation(.easeInOut(duration: 0.2), value: showControls)
         .onAppear { handleAppear() }
         .onDisappear {
-            if !engine.isPiPActive { engine.stop() }
-        }
-        .onChange(of: pip.isPictureInPictureActive) { _, isActive in
-            if isActive {
-                withAnimation(.easeOut(duration: 0.25)) { showGuide = true }
-            }
+            engine.stop()
         }
         .onKeyPress(.space) {
             engine.togglePause()
@@ -86,10 +74,7 @@ struct TeleprompterView: View {
             return .handled
         }
         .sheet(isPresented: $showSettingsSheet) {
-            TeleprompterSettingsSheet(engine: engine, pip: pip) {
-                showSettingsSheet = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { startPiP() }
-            }
+            TeleprompterSettingsSheet(engine: engine, pip: pip) { showSettingsSheet = false }
         }
     }
 
@@ -100,10 +85,7 @@ struct TeleprompterView: View {
         engine.settingsProvider = { [settings] in settings }
         engine.loadIfNeeded(script: script)
         engine.applySettings(settings)
-        if autoStartPiP {
-            if !engine.isRunning { engine.start() }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { startPiP() }
-        } else if !engine.isRunning {
+        if !engine.isRunning {
             engine.start(mode: settings.followModeDefault ? .follow : .uniform)
         }
     }
@@ -119,11 +101,6 @@ struct TeleprompterView: View {
         settings.fontSize = newSize.rounded()
     }
 
-    private func startPiP() {
-        guard !engine.isPiPActive else { return }
-        if !engine.isRunning { engine.start() }
-        engine.startPiP()
-    }
 
     // MARK: - 控制浮层
 
@@ -149,16 +126,6 @@ struct TeleprompterView: View {
 
             Spacer(minLength: 4)
 
-            if pip.isActive {
-                StudioIconButton(title: "停止悬浮", systemImage: "pip.exit", tint: .white, background: StudioTheme.crimson) {
-                    session.stopPiP()
-                }
-            } else {
-                StudioIconButton(title: "悬浮到原相机", systemImage: "pip.enter", tint: .white, background: StudioTheme.sky) {
-                    startPiP()
-                }
-            }
-
             StudioIconButton(title: "设置", systemImage: "slider.horizontal.3") {
                 showSettingsSheet = true
             }
@@ -168,7 +135,7 @@ struct TeleprompterView: View {
     }
 
     private var bottomDock: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 8) {
             StudioSegmentPicker(
                 options: PrompterEngine.Mode.allCases,
                 label: { $0.rawValue },
@@ -542,11 +509,10 @@ struct TeleprompterSettingsSheet: View {
     // body 拆成子视图，避免单个表达式太复杂导致编译器无法在合理时间内类型检查
     private var settingsContent: some View {
         VStack(alignment: .leading, spacing: 14) {
-            StudioSheetHeader(title: "提词设置", subtitle: "字号、行距、透明度、镜像、悬浮窗") {
+            StudioSheetHeader(title: "提词设置", subtitle: "字号、行距、镜像") {
                 dismiss()
             }
             displaySection
-            pipSection
             followSection
             tipsText
         }

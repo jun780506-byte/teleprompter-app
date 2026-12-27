@@ -61,14 +61,6 @@ struct ContentView: View {
                     .padding(.bottom, 120)
                 }
 
-                VStack(spacing: 0) {
-                    PiPActiveBanner(
-                        pip: session.engine.pip,
-                        onReturn: { session.restoreInterface() },
-                        onStop: { session.stopPiP() }
-                    )
-                    Spacer()
-                }
 
                 if let actionScript {
                     ScriptActionSheet(
@@ -83,7 +75,7 @@ struct ContentView: View {
                         },
                         onPiP: {
                             self.actionScript = nil
-                            session.openTeleprompter(script: actionScript, autoStartPiP: true)
+                            session.openTeleprompter(script: actionScript, autoStartPiP: false)
                         },
                         onEdit: {
                             self.actionScript = nil
