@@ -70,7 +70,7 @@ final class PiPHostView: UIView {
         stopButton.backgroundColor = UIColor(red: 0.96, green: 0.35, blue: 0.25, alpha: 1)
         stopButton.layer.cornerRadius = 14
         stopButton.layer.cornerCurve = .continuous
-        stopButton.addTarget(self, action: #selector(handleStop), for: .touchPrimary)
+        stopButton.addTarget(self, action: #selector(handleStop), for: .touchUpInside)
         addSubview(stopButton)
     }
 
@@ -480,6 +480,15 @@ extension PiPTeleprompter: AVPictureInPictureSampleBufferPlaybackDelegate {
     /// 覆盖所有帧时间戳的无穷区间，系统始终认为“有内容可播”
     func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
         CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
+    }
+
+    /// 系统快进/快退按钮：提词无时间轴可跳，直接回调完成
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        skipByInterval skipInterval: CMTime,
+        completion completionHandler: @escaping () -> Void
+    ) {
+        completionHandler()
     }
 
     /// 悬浮窗大小变化（用户缩放 / 全屏）：固定 720p 渲染由系统缩放，无需重建缓冲

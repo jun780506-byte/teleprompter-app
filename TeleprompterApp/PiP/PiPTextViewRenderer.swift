@@ -147,14 +147,18 @@ enum PiPTextViewRenderer {
         let framePath = CGPath(rect: CGRect(x: margin, y: 0, width: textWidth, height: 4000), transform: nil)
         let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: window.length), framePath, nil)
 
-        let lineCount = CTFrameGetLines(frame, nil)
+        // Swift 版 CTFrameGetLines 只收 frame、直接返回 CFArray
+        let cfLines = CTFrameGetLines(frame)
+        let lineCount = CFArrayGetCount(cfLines)
         guard lineCount > 0 else { return }
-        var lineRefs = [Unmanaged<CTLine>?](repeating: nil, count: lineCount)
-        CTFrameGetLines(frame, &lineRefs)
+        var lines: [CTLine] = []
+        lines.reserveCapacity(lineCount)
+        for i in 0..<lineCount {
+            guard let ptr = CFArrayGetValueAtIndex(cfLines, i) else { return }
+            lines.append(Unmanaged<CTLine>.fromOpaque(ptr).takeUnretainedValue())
+        }
         var origins = [CGPoint](repeating: .zero, count: lineCount)
         CTFrameGetLineOrigins(frame, CFRange(location: 0, length: lineCount), &origins)
-        let lines = lineRefs.compactMap { $0?.takeUnretainedValue() }
-        guard lines.count == lineCount else { return }
 
         // 找到“正在读的字”所在的那一行
         var currentLineIndex = lines.count - 1
@@ -214,21 +218,17 @@ enum PiPTextViewRenderer {
     private static func attributed(_ text: String, fontSize: CGFloat, alpha: CGFloat, config: PiPDisplayConfig) -> NSAttributedString {
         let font = CTFontCreateWithName("PingFangSC-Semibold" as CFString, fontSize, nil)
         let color = UIColor.white.withAlphaComponent(alpha)
-        var alignment = CTTextAlignment.left
-        var lineSpacing = fontSize * CGFloat(min(1.2, max(0, config.lineSpacing)))
-        var paragraphSpacing = fontSize * 0.55
-        var lineBreak = CTLineBreakMode.byWordWrapping
-        let settings = [
-            CTParagraphStyleSetting(spec: .alignment, valueSize: MemoryLayout<CTTextAlignment>.size, value: &alignment),
-            CTParagraphStyleSetting(spec: .lineSpacingAdjustment, valueSize: MemoryLayout<CGFloat>.size, value: &lineSpacing),
-            CTParagraphStyleSetting(spec: .paragraphSpacing, valueSize: MemoryLayout<CGFloat>.size, value: &paragraphSpacing),
-            CTParagraphStyleSetting(spec: .lineBreakMode, valueSize: MemoryLayout<CTLineBreakMode>.size, value: &lineBreak),
-        ]
-        let style = CTParagraphStyleCreate(settings, settings.count)
+        // 用 NSMutableParagraphStyle 代替 CTParagraphStyleSetting 的 &局部变量指针
+        // （后者编译器警告指针可能不存活到调用结束，行距/对齐可能读到垃圾值）
+        let style = NSMutableParagraphStyle()
+        style.alignment = .left
+        style.lineSpacing = fontSize * CGFloat(min(1.2, max(0, config.lineSpacing)))
+        style.paragraphSpacing = fontSize * 0.55
+        style.lineBreakMode = .byWordWrapping
         return NSAttributedString(string: text, attributes: [
             NSAttributedString.Key(kCTFontAttributeName as String): font,
             NSAttributedString.Key(kCTForegroundColorAttributeName as String): color.cgColor,
-            NSAttributedString.Key(kCTParagraphStyleAttributeName as String): style,
+            .paragraphStyle: style,
         ])
     }
 }

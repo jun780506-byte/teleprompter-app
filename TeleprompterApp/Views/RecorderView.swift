@@ -316,7 +316,7 @@ struct RecorderView: View {
             .onChanged { value in
                 if pinchStartSize == nil { pinchStartSize = windowSize }
                 guard let start = pinchStartSize else { return }
-                let scale = CGFloat(value.magnitude)
+                let scale = CGFloat(value.magnification)
                 let newWidth = min(max(screenSize.width - 16, 180), max(180, start.width * scale))
                 let newHeight = min(screenSize.height * 0.7, max(160, start.height * scale))
                 windowSize = CGSize(width: newWidth, height: newHeight)

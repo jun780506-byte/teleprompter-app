@@ -522,46 +522,7 @@ struct TeleprompterSettingsSheet: View {
             ZStack {
                 StudioTheme.canvas.ignoresSafeArea()
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        StudioSheetHeader(title: "提词设置", subtitle: "字号、行距、透明度、镜像、悬浮窗") {
-                            dismiss()
-                        }
-
-                        section("显示") {
-                            StudioSliderRow(title: "字号", valueText: "\(Int(settings.fontSize)) pt", value: $settings.fontSize, range: 24...80)
-                            StudioSliderRow(title: "行距", valueText: "\(Int(settings.lineSpacing * 100))%", value: $settings.lineSpacing, range: 0...1.2, step: 0.05)
-                            StudioSliderRow(title: "字距", valueText: "\(Int(settings.letterSpacing)) pt", value: $settings.letterSpacing, range: 0...12)
-                            StudioSliderRow(title: "当前行位置", valueText: focalText, value: $settings.focalRatio, range: 0.25...0.7, step: 0.01)
-                            StudioPickerRow(title: "文字颜色", options: PromptTextColor.allCases, label: { $0.title }, selection: $settings.textColor)
-                            StudioToggleRow(title: "已读字变暗", subtitle: "读过的字淡化，眼睛更容易找到当前字", isOn: $settings.dimRead)
-                            StudioToggleRow(title: "文字镜像", subtitle: "文字左右翻转，配合物理提词器使用", isOn: $settings.mirrorText)
-                            StudioSliderRow(title: "拍摄页提词窗背景", valueText: "\(Int(settings.panelOpacity * 100))%", value: $settings.panelOpacity, range: 0...1, step: 0.05)
-                        }
-
-                        section("悬浮窗（原相机模式）") {
-                            StudioSliderRow(title: "悬浮窗字号", valueText: "\(Int(settings.pipFontSize))", value: $settings.pipFontSize, range: 72...168)
-                            StudioSliderRow(title: "悬浮窗背景不透明度", valueText: "\(Int(settings.pipBackgroundOpacity * 100))%", value: $settings.pipBackgroundOpacity, range: 0.05...1, step: 0.05)
-                            StudioSliderRow(title: "悬浮窗行距", valueText: "\(Int(settings.pipLineSpacing * 100))%", value: $settings.pipLineSpacing, range: 0...1.2, step: 0.05)
-                            StudioSliderRow(title: "悬浮窗边距", valueText: "\(Int(settings.pipMargin * 100))%", value: $settings.pipMargin, range: 0...1, step: 0.05)
-                            StudioToggleRow(title: "悬浮窗文字镜像", isOn: $settings.pipMirror)
-                            if !pip.isActive {
-                                StudioBigButton(title: "悬浮到原相机", systemImage: "pip.enter", style: .tinted(StudioTheme.sky), action: onStartPiP)
-                            }
-                        }
-
-                        section("跟读与操作") {
-                            StudioSliderRow(title: "跟读灵敏度", valueText: sensitivityText, value: $settings.followSensitivity, range: 0.5...1.5, step: 0.05, subtitle: "只影响识别中断后的自救速度，不改变“停就停、不超前”")
-                            StudioSliderRow(title: "匀速速度", valueText: "\(Int(settings.uniformCharsPerMinute)) 字/分", value: $settings.uniformCharsPerMinute, range: AppSettings.speedRange, step: 5)
-                            StudioToggleRow(title: "双击暂停 / 继续", subtitle: "在提词画面上双击", isOn: $settings.doubleTapPause)
-                            StudioToggleRow(title: "显示跟读诊断信息", subtitle: "排查“为什么没跟上”时打开", isOn: $settings.showDiagnostics)
-                        }
-
-                        Text("小技巧：在提词画面双指捏合可随时缩放字号；上下拖动可手动滚动，松手后跟读会从新位置继续；连接蓝牙键盘时，空格暂停、方向键切句。")
-                            .font(.system(size: 12))
-                            .foregroundStyle(StudioTheme.sand)
-                            .padding(.horizontal, 4)
-                    }
-                    .padding(16)
+                    settingsContent
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
@@ -576,6 +537,70 @@ struct TeleprompterSettingsSheet: View {
             .onChange(of: settings.followSensitivity) { _, _ in engine.applySettings(settings) }
             .onChange(of: settings.uniformCharsPerMinute) { _, _ in engine.applySettings(settings) }
         }
+    }
+
+    // body 拆成子视图，避免单个表达式太复杂导致编译器无法在合理时间内类型检查
+    private var settingsContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            StudioSheetHeader(title: "提词设置", subtitle: "字号、行距、透明度、镜像、悬浮窗") {
+                dismiss()
+            }
+            displaySection
+            pipSection
+            followSection
+            tipsText
+        }
+        .padding(16)
+    }
+
+    private var displaySection: some View {
+        section("显示") {
+            StudioSliderRow(title: "字号", valueText: "\(Int(settings.fontSize)) pt", value: $settings.fontSize, range: 24...80)
+            StudioSliderRow(title: "行距", valueText: "\(Int(settings.lineSpacing * 100))%", value: $settings.lineSpacing, range: 0...1.2, step: 0.05)
+            StudioSliderRow(title: "字距", valueText: "\(Int(settings.letterSpacing)) pt", value: $settings.letterSpacing, range: 0...12)
+            StudioSliderRow(title: "当前行位置", valueText: focalText, value: $settings.focalRatio, range: 0.25...0.7, step: 0.01)
+            StudioPickerRow(title: "文字颜色", options: PromptTextColor.allCases, label: { $0.title }, selection: $settings.textColor)
+            StudioToggleRow(title: "已读字变暗", subtitle: "读过的字淡化，眼睛更容易找到当前字", isOn: $settings.dimRead)
+            StudioToggleRow(title: "文字镜像", subtitle: "文字左右翻转，配合物理提词器使用", isOn: $settings.mirrorText)
+            StudioSliderRow(title: "拍摄页提词窗背景", valueText: "\(Int(settings.panelOpacity * 100))%", value: $settings.panelOpacity, range: 0...1, step: 0.05)
+        }
+    }
+
+    private var pipSection: some View {
+        section("悬浮窗（原相机模式）") {
+            StudioSliderRow(title: "悬浮窗字号", valueText: "\(Int(settings.pipFontSize))", value: $settings.pipFontSize, range: 72...168)
+            StudioSliderRow(title: "悬浮窗背景不透明度", valueText: "\(Int(settings.pipBackgroundOpacity * 100))%", value: $settings.pipBackgroundOpacity, range: 0.05...1, step: 0.05)
+            StudioSliderRow(title: "悬浮窗行距", valueText: "\(Int(settings.pipLineSpacing * 100))%", value: $settings.pipLineSpacing, range: 0...1.2, step: 0.05)
+            StudioSliderRow(title: "悬浮窗边距", valueText: "\(Int(settings.pipMargin * 100))%", value: $settings.pipMargin, range: 0...1, step: 0.05)
+            StudioToggleRow(title: "悬浮窗文字镜像", isOn: $settings.pipMirror)
+            if !pip.isActive {
+                StudioBigButton(title: "悬浮到原相机", systemImage: "pip.enter", style: .tinted(StudioTheme.sky), action: onStartPiP)
+            }
+        }
+    }
+
+    private var followSection: some View {
+        section("跟读与操作") {
+            // subtitle 必须按成员顺序写在 valueText 之前，写到 step 后面会让类型检查超时
+            StudioSliderRow(
+                title: "跟读灵敏度",
+                subtitle: "只影响识别中断后的自救速度，不改变“停就停、不超前”",
+                valueText: sensitivityText,
+                value: $settings.followSensitivity,
+                range: 0.5...1.5,
+                step: 0.05
+            )
+            StudioSliderRow(title: "匀速速度", valueText: "\(Int(settings.uniformCharsPerMinute)) 字/分", value: $settings.uniformCharsPerMinute, range: AppSettings.speedRange, step: 5)
+            StudioToggleRow(title: "双击暂停 / 继续", subtitle: "在提词画面上双击", isOn: $settings.doubleTapPause)
+            StudioToggleRow(title: "显示跟读诊断信息", subtitle: "排查“为什么没跟上”时打开", isOn: $settings.showDiagnostics)
+        }
+    }
+
+    private var tipsText: some View {
+        Text("小技巧：在提词画面双指捏合可随时缩放字号；上下拖动可手动滚动，松手后跟读会从新位置继续；连接蓝牙键盘时，空格暂停、方向键切句。")
+            .font(.system(size: 12))
+            .foregroundStyle(StudioTheme.sand)
+            .padding(.horizontal, 4)
     }
 
     private var sensitivityText: String {

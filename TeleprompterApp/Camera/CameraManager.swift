@@ -127,12 +127,9 @@ final class CameraManager: NSObject, ObservableObject {
             ciContext = CIContext(options: [.useSoftwareRenderer: false])
         }
         conversionPreviewLayer = AVCaptureVideoPreviewLayer(session: session)
-        conversionPreviewLayer.automaticallyAdjustsVideoMirroring = false
         conversionPreviewLayer.videoGravity = .resizeAspectFill
         super.init()
-        if conversionPreviewLayer.isVideoRotationAngleSupported(90) {
-            conversionPreviewLayer.videoRotationAngle = 90
-        }
+        configureConversionPreviewLayer()
     }
 
     // MARK: - 会话
@@ -230,6 +227,8 @@ final class CameraManager: NSObject, ObservableObject {
         if mirror {
             layerPoint.x = size.width - layerPoint.x
         }
+        // init 时会话尚无输入、connection 可能为 nil，换算前再应用一次
+        configureConversionPreviewLayer()
         conversionPreviewLayer.frame = CGRect(origin: .zero, size: size)
         let devicePoint = conversionPreviewLayer.captureDevicePointConverted(fromLayerPoint: layerPoint)
 
@@ -261,13 +260,26 @@ final class CameraManager: NSObject, ObservableObject {
     /// 曝光补偿（通常 -2 ~ +2，按设备实际范围夹取）
     func setExposureBias(_ bias: Float) {
         sessionQueue.async { [weak self] in
-            guard let self, let device = self.videoInput?.device, device.isExposureBiasSupported else { return }
+            guard let self, let device = self.videoInput?.device,
+                  device.maxExposureTargetBias > device.minExposureTargetBias else { return }
             let clamped = max(device.minExposureTargetBias, min(device.maxExposureTargetBias, bias))
             device.setExposureTargetBias(clamped) { _ in
                 DispatchQueue.main.async {
                     self.currentExposureBias = clamped
                 }
             }
+        }
+    }
+
+    /// 镜像 / 旋转是 AVCaptureConnection 的属性（不是预览层本身的）
+    private func configureConversionPreviewLayer() {
+        guard let connection = conversionPreviewLayer.connection else { return }
+        connection.automaticallyAdjustsVideoMirroring = false
+        if connection.isVideoMirroringSupported {
+            connection.isVideoMirrored = false
+        }
+        if connection.isVideoRotationAngleSupported(90) {
+            connection.videoRotationAngle = 90
         }
     }
 

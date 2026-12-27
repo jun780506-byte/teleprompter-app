@@ -4,7 +4,7 @@ import UIKit
 // MARK: - 稿件导入（txt / Word .docx .doc / rtf，尽力而为，不引入第三方库）
 //
 // - txt：依次尝试 UTF-8、UTF-16、GB18030（Windows 记事本常见的中文编码）。
-// - docx / doc / rtf：用系统 UIKit 的 NSAttributedString 文档读取能力（与系统“文件”App 同一套解析器），
+// - rtf：用系统 UIKit 的 NSAttributedString 文档读取能力；iOS 无 officeOpenXML/docFormat，docx/doc 给中文提示，
 //   在主线程执行，文件通常很小，不会卡顿；失败时返回中文错误，不崩溃。
 
 enum ScriptImportError: LocalizedError {
@@ -15,7 +15,7 @@ enum ScriptImportError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .unsupported(let ext):
-            return "暂不支持 .\(ext) 格式。请在 Word 里另存为 .docx 或 .txt 后再导入。"
+            return "暂不支持 .\(ext) 格式。iOS 系统无法直接解析 Word 文档，请在 Word 里另存为 .txt 或 .rtf 后再导入，或复制文字用「粘贴导入」。"
         case .unreadable(let message):
             return "文件读取失败：\(message)。可以试试复制文字后用「粘贴导入」。"
         case .empty:
@@ -49,18 +49,17 @@ enum ScriptImporter {
                 throw ScriptImportError.unreadable("编码无法识别")
             }
             return text
-        case "docx":
-            return try readRichDocument(url, type: .officeOpenXML)
-        case "doc":
-            return try readRichDocument(url, type: .docFormat)
+        case "docx", "doc":
+            // NSAttributedString.DocumentType 在 iOS 上没有 officeOpenXML/docFormat（仅 macOS）
+            throw ScriptImportError.unsupported(ext)
         case "rtf":
             return try readRichDocument(url, type: .rtf)
         default:
-            // 未知扩展名：先当纯文本试，再当 docx 试
+            // 未知扩展名：先当纯文本试，再当 rtf 试
             if let text = readPlainText(url), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return text
             }
-            if let text = try? readRichDocument(url, type: .officeOpenXML) {
+            if let text = try? readRichDocument(url, type: .rtf) {
                 return text
             }
             throw ScriptImportError.unsupported(ext.isEmpty ? "未知" : ext)

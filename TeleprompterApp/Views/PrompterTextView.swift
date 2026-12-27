@@ -22,7 +22,7 @@ struct PrompterTextConfig: Equatable {
 //
 // 为什么用 UITextView 而不是 SwiftUI ScrollView：
 // - 长稿布局惰性、性能稳定；拖动滚动 + 惯性系统自带；
-// - 用 NSLayoutManager 临时属性做逐字底块高亮与已读变暗，只触发重绘不触发布局；
+// - 用 NSTextStorage 属性做逐字底块高亮与已读变暗（iOS 的 NSLayoutManager 没有 macOS 的临时属性 API）；
 // - 可精确取任意字符所在行的矩形 → 当前行始终停在“视线位置”，并用 CADisplayLink 平滑滚动。
 // 通过 init(frame:textContainer:) 传入 TextKit 1 的 NSTextStorage / NSLayoutManager / NSTextContainer，
 // UITextView 会沿用这套 TextKit 1 栈，layoutManager 可直接查询行矩形。
@@ -215,6 +215,7 @@ final class PrompterTextView: UIView, UITextViewDelegate, UIScrollViewDelegate, 
         let full = NSRange(location: 0, length: textStorage.length)
         guard full.length > 0 else { return }
         textStorage.addAttributes(baseAttributes(emphasized: false), range: full)
+        textStorage.removeAttribute(.backgroundColor, range: full)
         let boldFont = UIFont.systemFont(ofSize: config.fontSize, weight: .heavy)
         for (index, range) in sentenceRanges.enumerated() where index < flags.count && flags[index] {
             textStorage.addAttribute(.font, value: boldFont, range: range)
@@ -229,35 +230,41 @@ final class PrompterTextView: UIView, UITextViewDelegate, UIScrollViewDelegate, 
         let full = NSRange(location: 0, length: textStorage.length)
         guard full.length > 0 else { return }
 
+        // iOS 无 NSLayoutManager 临时属性，改写 textStorage 本身的属性，批量编辑只通知一次。
+        // 注意：清已读变暗不能 removeAttribute(.foregroundColor)（会露出默认黑字），
+        // 必须恢复成基础白字色 config.textColor；底块则可直接移除。
+        textStorage.beginEditing()
+        defer { textStorage.endEditing() }
+
         // 1) 已读句变暗（增量维护，避免每字全篇重设）
         if config.dimRead {
             if s < lastDimmedSentence || lastDimmedSentence < 0 {
-                layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: full)
+                textStorage.addAttribute(.foregroundColor, value: config.textColor, range: full)
                 lastDimmedSentence = 0
             }
             if s > lastDimmedSentence, lastDimmedSentence < sentenceRanges.count {
                 let from = sentenceRanges[lastDimmedSentence].location
                 let to = sentenceRanges[s].location
                 if to > from {
-                    layoutManager.addTemporaryAttribute(
+                    textStorage.addAttribute(
                         .foregroundColor,
                         value: config.textColor.withAlphaComponent(0.42),
-                        forCharacterRange: NSRange(location: from, length: to - from)
+                        range: NSRange(location: from, length: to - from)
                     )
                 }
                 lastDimmedSentence = s
             }
         } else if lastDimmedSentence > 0 {
-            layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: full)
+            textStorage.addAttribute(.foregroundColor, value: config.textColor, range: full)
             lastDimmedSentence = 0
         }
 
         // 2) 清掉上一句的底块，再给当前句上色
         if lastRenderedSentence >= 0, lastRenderedSentence != s, lastRenderedSentence < sentenceRanges.count {
-            layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: sentenceRanges[lastRenderedSentence])
+            textStorage.removeAttribute(.backgroundColor, range: sentenceRanges[lastRenderedSentence])
         }
         let range = sentenceRanges[s]
-        layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: range)
+        textStorage.removeAttribute(.backgroundColor, range: range)
 
         let offsets = sentenceCharOffsets[s]
         let characters = sentenceCharacters[s]
@@ -265,10 +272,10 @@ final class PrompterTextView: UIView, UITextViewDelegate, UIScrollViewDelegate, 
         if readCount > 0 {
             let readLength = readCount < offsets.count ? offsets[readCount] : range.length
             if readLength > 0 {
-                layoutManager.addTemporaryAttribute(
+                textStorage.addAttribute(
                     .backgroundColor,
                     value: config.highlightColor.withAlphaComponent(0.26),
-                    forCharacterRange: NSRange(location: range.location, length: readLength)
+                    range: NSRange(location: range.location, length: readLength)
                 )
             }
         }
@@ -281,10 +288,10 @@ final class PrompterTextView: UIView, UITextViewDelegate, UIScrollViewDelegate, 
             let start = offsets[currentIndex]
             let end = currentIndex + 1 < offsets.count ? offsets[currentIndex + 1] : range.length
             if end > start {
-                layoutManager.addTemporaryAttribute(
+                textStorage.addAttribute(
                     .backgroundColor,
                     value: config.highlightColor,
-                    forCharacterRange: NSRange(location: range.location + start, length: end - start)
+                    range: NSRange(location: range.location + start, length: end - start)
                 )
             }
         }
@@ -307,7 +314,7 @@ final class PrompterTextView: UIView, UITextViewDelegate, UIScrollViewDelegate, 
     private func lineRect(forCharacterLocation location: Int) -> CGRect {
         let clamped = min(max(0, location), max(0, textStorage.length - 1))
         let glyph = layoutManager.glyphIndexForCharacter(at: clamped)
-        return layoutManager.lineFragmentUsedRect(forGlyphAt: glyph)
+        return layoutManager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
     }
 
     private func recomputeTarget() {
